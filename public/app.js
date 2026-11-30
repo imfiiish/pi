@@ -41,6 +41,7 @@ const ui = {
 	changeCwd: $("#change-cwd"),
 	workspaceModal: $("#workspace-modal"),
 	workspaceInput: $("#workspace-input"),
+	workspaceSuggest: $("#workspace-suggest"),
 	workspaceNote: $("#workspace-note"),
 	workspaceCurrent: $("#workspace-current"),
 	workspaceSwitch: $("#workspace-switch"),
@@ -2315,9 +2316,164 @@ async function deleteSession(sessionPath) {
 // Workspace
 // ---------------------------------------------------------------------------
 
+const workspaceCompletion = {
+	timer: null,
+	token: 0,
+	value: null,
+	base: "",
+	prefix: "",
+	commonPrefix: "",
+	entries: [],
+	index: -1,
+};
+
+function resetWorkspaceSuggestions() {
+	clearTimeout(workspaceCompletion.timer);
+	workspaceCompletion.timer = null;
+	workspaceCompletion.token += 1;
+	workspaceCompletion.value = null;
+	workspaceCompletion.base = "";
+	workspaceCompletion.prefix = "";
+	workspaceCompletion.commonPrefix = "";
+	workspaceCompletion.entries = [];
+	workspaceCompletion.index = -1;
+	renderWorkspaceSuggestions();
+}
+
+function renderWorkspaceSuggestions() {
+	const entries = workspaceCompletion.entries;
+	const open = entries.length > 0;
+	ui.workspaceInput.setAttribute("aria-expanded", open ? "true" : "false");
+	if (!open) {
+		ui.workspaceSuggest.replaceChildren();
+		ui.workspaceSuggest.classList.add("hidden");
+		return;
+	}
+	const nodes = entries.slice(0, 80).map((entry, index) => {
+		const item = document.createElement("div");
+		item.className = `path-suggest-item${index === workspaceCompletion.index ? " active" : ""}`;
+		item.dataset.index = String(index);
+		item.setAttribute("role", "option");
+		item.setAttribute("aria-selected", index === workspaceCompletion.index ? "true" : "false");
+		item.innerHTML = icon("folder");
+		const name = document.createElement("span");
+		name.className = "name";
+		name.textContent = entry.name;
+		item.append(name);
+		return item;
+	});
+	ui.workspaceSuggest.replaceChildren(...nodes);
+	ui.workspaceSuggest.classList.remove("hidden");
+	ui.workspaceSuggest.querySelector(".path-suggest-item.active")?.scrollIntoView({ block: "nearest" });
+}
+
+async function loadWorkspaceSuggestions() {
+	const value = ui.workspaceInput.value;
+	const token = ++workspaceCompletion.token;
+	let data;
+	try {
+		data = await api(`/api/workspace/complete?path=${encodeURIComponent(value)}`);
+	} catch {
+		if (token !== workspaceCompletion.token) return null;
+		workspaceCompletion.entries = [];
+		workspaceCompletion.index = -1;
+		renderWorkspaceSuggestions();
+		return null;
+	}
+	if (token !== workspaceCompletion.token) return null;
+	// The input lost focus while the request was in flight; drop the result.
+	if (document.activeElement !== ui.workspaceInput) return null;
+	// Keep the highlighted row when the value did not change (e.g. pressing Tab again).
+	const sameValue = workspaceCompletion.value === value;
+	workspaceCompletion.value = value;
+	workspaceCompletion.base = typeof data?.base === "string" ? data.base : "";
+	workspaceCompletion.prefix = typeof data?.prefix === "string" ? data.prefix : "";
+	workspaceCompletion.commonPrefix = typeof data?.commonPrefix === "string" ? data.commonPrefix : "";
+	workspaceCompletion.entries = Array.isArray(data?.entries) ? data.entries.slice(0, 80) : [];
+	workspaceCompletion.index =
+		sameValue && workspaceCompletion.index < workspaceCompletion.entries.length
+			? workspaceCompletion.index
+			: -1;
+	renderWorkspaceSuggestions();
+	return data;
+}
+
+function scheduleWorkspaceSuggestions() {
+	clearTimeout(workspaceCompletion.timer);
+	workspaceCompletion.timer = setTimeout(() => {
+		workspaceCompletion.timer = null;
+		if (!ui.workspaceModal.classList.contains("hidden")) loadWorkspaceSuggestions();
+	}, 150);
+}
+
+function selectWorkspaceSuggestion(index) {
+	const count = workspaceCompletion.entries.length;
+	if (count === 0) return;
+	workspaceCompletion.index = index < 0 ? 0 : index % count;
+	renderWorkspaceSuggestions();
+}
+
+function moveWorkspaceSuggestion(delta) {
+	const count = workspaceCompletion.entries.length;
+	if (count === 0) return;
+	const current = workspaceCompletion.index;
+	selectWorkspaceSuggestion(
+		current < 0 ? (delta > 0 ? 0 : count - 1) : (current + delta + count) % count,
+	);
+}
+
+function caretToEnd() {
+	const length = ui.workspaceInput.value.length;
+	ui.workspaceInput.setSelectionRange(length, length);
+}
+
+async function acceptWorkspaceSuggestion(entry) {
+	ui.workspaceInput.value = `${entry.path}/`;
+	caretToEnd();
+	workspaceCompletion.index = -1;
+	await loadWorkspaceSuggestions();
+}
+
+async function completeWorkspacePath() {
+	const data = await loadWorkspaceSuggestions();
+	if (!data) return;
+	const entries = workspaceCompletion.entries;
+	if (entries.length === 0) return;
+	const highlighted = workspaceCompletion.index >= 0 ? entries[workspaceCompletion.index] : null;
+	if (highlighted) {
+		await acceptWorkspaceSuggestion(highlighted);
+		return;
+	}
+	if (entries.length === 1) {
+		await acceptWorkspaceSuggestion(entries[0]);
+		return;
+	}
+	const common = workspaceCompletion.commonPrefix;
+	if (common.length > workspaceCompletion.prefix.length) {
+		ui.workspaceInput.value = workspaceCompletion.base + common;
+		caretToEnd();
+		await loadWorkspaceSuggestions();
+		selectWorkspaceSuggestion(0);
+		return;
+	}
+	// Ambiguous with nothing left to extend: highlight the first match so the next Tab accepts it.
+	selectWorkspaceSuggestion(0);
+}
+
+async function previousWorkspaceSuggestion() {
+	if (workspaceCompletion.entries.length === 0) {
+		await loadWorkspaceSuggestions();
+		if (workspaceCompletion.entries.length === 0) return;
+		workspaceCompletion.index = 0;
+	}
+	moveWorkspaceSuggestion(-1);
+}
+
 function openWorkspace() {
+	resetWorkspaceSuggestions();
 	ui.workspaceInput.value = state.cwd ?? "";
-	ui.workspaceNote.textContent = "Relative paths resolve from the current workspace; ~ is expanded.";
+	ui.workspaceNote.textContent =
+		"Relative paths resolve from the current workspace; ~ is expanded. Tab completes directories.";
 	ui.workspaceCurrent.textContent = state.cwd ?? "";
 	ui.workspaceModal.classList.remove("hidden");
 	ui.workspaceInput.focus();
@@ -2325,6 +2481,7 @@ function openWorkspace() {
 }
 
 function closeWorkspace() {
+	resetWorkspaceSuggestions();
 	ui.workspaceModal.classList.add("hidden");
 }
 
@@ -2522,11 +2679,56 @@ function wire() {
 	ui.workspaceModal.addEventListener("click", (event) => {
 		if (event.target.closest("[data-close-workspace]")) closeWorkspace();
 	});
+	ui.workspaceInput.addEventListener("input", () => {
+		workspaceCompletion.index = -1;
+		scheduleWorkspaceSuggestions();
+	});
+	ui.workspaceInput.addEventListener("blur", () => {
+		workspaceCompletion.index = -1;
+		workspaceCompletion.entries = [];
+		renderWorkspaceSuggestions();
+	});
 	ui.workspaceInput.addEventListener("keydown", (event) => {
-		if (event.key === "Enter" && !event.isComposing) {
+		if (event.isComposing) return;
+		const open = workspaceCompletion.entries.length > 0;
+		if (event.key === "Tab") {
 			event.preventDefault();
-			switchWorkspace();
+			if (event.shiftKey) previousWorkspaceSuggestion();
+			else completeWorkspacePath();
+			return;
 		}
+		if (open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+			event.preventDefault();
+			moveWorkspaceSuggestion(event.key === "ArrowDown" ? 1 : -1);
+			return;
+		}
+		if (event.key === "Escape" && open) {
+			event.preventDefault();
+			event.stopPropagation();
+			workspaceCompletion.index = -1;
+			workspaceCompletion.entries = [];
+			renderWorkspaceSuggestions();
+			return;
+		}
+		if (event.key === "Enter") {
+			event.preventDefault();
+			const highlighted =
+				open && workspaceCompletion.index >= 0
+					? workspaceCompletion.entries[workspaceCompletion.index]
+					: null;
+			if (highlighted) acceptWorkspaceSuggestion(highlighted);
+			else switchWorkspace();
+		}
+	});
+	ui.workspaceSuggest.addEventListener("mousedown", (event) => {
+		// Keep focus in the input so picking a suggestion does not close the list first.
+		if (event.target.closest(".path-suggest-item")) event.preventDefault();
+	});
+	ui.workspaceSuggest.addEventListener("click", (event) => {
+		const item = event.target.closest(".path-suggest-item");
+		if (!item) return;
+		const entry = workspaceCompletion.entries[Number(item.dataset.index)];
+		if (entry) acceptWorkspaceSuggestion(entry);
 	});
 
 	$("#toggle-sidebar").addEventListener("click", openSidebar);

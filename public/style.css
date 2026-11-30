@@ -2155,6 +2155,56 @@ details.notice summary::-webkit-details-marker {
 	white-space: normal;
 }
 
+.path-field {
+	position: relative;
+}
+
+.path-suggest {
+	position: absolute;
+	top: calc(100% + 4px);
+	left: 0;
+	right: 0;
+	z-index: 6;
+	max-height: min(240px, 40vh);
+	overflow: auto;
+	padding: 4px;
+	border: 1px solid var(--border-strong);
+	border-radius: 10px;
+	background: var(--bg-elev-2);
+	box-shadow: var(--shadow-sm);
+}
+
+.path-suggest-item {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 5px 8px;
+	border-radius: 6px;
+	font-family: var(--mono);
+	font-size: 11.5px;
+	color: var(--text-soft);
+	cursor: pointer;
+	white-space: nowrap;
+	overflow: hidden;
+}
+
+.path-suggest-item .icon {
+	width: 13px;
+	height: 13px;
+	color: var(--dim);
+}
+
+.path-suggest-item .name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.path-suggest-item:hover,
+.path-suggest-item.active {
+	background: var(--bg-hover);
+	color: var(--text);
+}
+
 .modal-actions {
 	display: flex;
 	align-items: center;

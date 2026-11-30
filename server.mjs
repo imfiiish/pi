@@ -140,6 +140,31 @@ function errorMessage(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 
+function expandHome(input) {
+	if (input === "~") return os.homedir();
+	if (input.startsWith("~/") || input.startsWith("~\\")) return path.join(os.homedir(), input.slice(2));
+	return input;
+}
+
+/** Longest common prefix of a list of names, compared case-insensitively. */
+function commonPrefixOf(names) {
+	if (names.length === 0) return "";
+	let prefix = names[0];
+	for (let i = 1; i < names.length && prefix; i++) {
+		const other = names[i];
+		let j = 0;
+		while (j < prefix.length && j < other.length && prefix[j].toLowerCase() === other[j].toLowerCase()) j++;
+		prefix = prefix.slice(0, j);
+	}
+	return prefix;
+}
+
+/** Resolve a user-typed path (relative, absolute or ~-prefixed) to an absolute directory. */
+function resolveWorkspacePath(input) {
+	const expanded = expandHome(input === "" ? "." : input);
+	return path.resolve(CWD, expanded);
+}
+
 async function listStoredSessions() {
 	try {
 		const infos = await SessionManager.list(CWD);
@@ -680,11 +705,7 @@ app.post("/api/sessions/:key/tree/navigate", wrap(async (req, res) => {
 app.post("/api/workspace", wrap(async (req, res) => {
 	const requested = typeof req.body?.cwd === "string" ? req.body.cwd.trim() : "";
 	if (!requested) throw new HttpError(400, "cwd is required");
-	const expanded =
-		requested === "~" || requested.startsWith("~/")
-			? path.join(os.homedir(), requested.slice(1))
-			: requested;
-	const resolved = path.resolve(CWD, expanded);
+	const resolved = resolveWorkspacePath(requested);
 	let stat;
 	try {
 		stat = fs.statSync(resolved);
@@ -712,6 +733,63 @@ app.post("/api/workspace", wrap(async (req, res) => {
 		sessionDir,
 		changed,
 		sessions: await listStoredSessions(),
+	});
+}));
+
+// Directory completion for the workspace picker. The raw (unresolved) path style is echoed back
+// so relative paths and ~ keep working when a suggestion is accepted.
+app.get("/api/workspace/complete", wrap(async (req, res) => {
+	const raw = typeof req.query.path === "string" ? req.query.path : "";
+	const lastSep = Math.max(raw.lastIndexOf("/"), process.platform === "win32" ? raw.lastIndexOf("\\") : -1);
+	let base = raw.slice(0, lastSep + 1);
+	let needle = raw.slice(lastSep + 1);
+	if (raw === "~") {
+		base = "~/";
+		needle = "";
+	}
+
+	const dir = resolveWorkspacePath(base);
+	const payload = { dir, base, prefix: needle, total: 0, commonPrefix: "", entries: [] };
+	let dirents;
+	try {
+		if (!fs.statSync(dir).isDirectory()) throw new Error("not a directory");
+		fs.accessSync(dir, fs.constants.R_OK | fs.constants.X_OK);
+		dirents = fs.readdirSync(dir, { withFileTypes: true });
+	} catch {
+		res.json(payload);
+		return;
+	}
+
+	const showHidden = needle.startsWith(".");
+	const names = [];
+	for (const dirent of dirents) {
+		const name = dirent.name;
+		if (!showHidden && name.startsWith(".")) continue;
+		let isDir = dirent.isDirectory();
+		if (!isDir && dirent.isSymbolicLink()) {
+			try {
+				isDir = fs.statSync(path.join(dir, name)).isDirectory();
+			} catch {
+				isDir = false;
+			}
+		}
+		if (isDir) names.push(name);
+	}
+	names.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+
+	let matches = names.filter((name) => name.startsWith(needle));
+	if (needle && matches.length === 0) {
+		const lower = needle.toLowerCase();
+		matches = names.filter((name) => name.toLowerCase().startsWith(lower));
+	}
+
+	res.json({
+		dir,
+		base,
+		prefix: needle,
+		total: matches.length,
+		commonPrefix: commonPrefixOf(matches),
+		entries: matches.slice(0, 200).map((name) => ({ name, path: base + name })),
 	});
 }));
 
