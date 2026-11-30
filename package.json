@@ -4,7 +4,8 @@
   "description": "A local web UI for the Pi coding agent",
   "scripts": {
     "start": "node server.mjs",
-    "dev": "node --watch server.mjs"
+    "dev": "node --watch server.mjs",
+    "build:binary": "node scripts/build-piguin.mjs"
   },
   "keywords": [
     "pi",

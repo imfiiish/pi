@@ -53,7 +53,7 @@ function parseArgs(argv) {
 			case "-h":
 				console.log(`pi web — web UI for the Pi coding agent
 
-Usage: npm start [-- options]
+Usage: piguin [options]          (or: npm start -- [options])
 
 Options:
   -p, --port <port>   Port to listen on (default: 3141)
@@ -523,7 +523,7 @@ const vendor = {
 	"/vendor/purify.es.mjs": "node_modules/dompurify/dist/purify.es.mjs",
 };
 for (const [route, file] of Object.entries(vendor)) {
-	app.get(route, (_req, res) => res.sendFile(path.join(__dirname, file)));
+	app.get(route, (_req, res) => res.sendFile(file, { root: __dirname }));
 }
 
 app.use((req, res) => {
@@ -531,7 +531,7 @@ app.use((req, res) => {
 		res.status(404).json({ error: "Not found" });
 		return;
 	}
-	res.sendFile(path.join(publicDir, "index.html"));
+	res.sendFile("index.html", { root: publicDir });
 });
 
 // Release idle sessions that no browser is watching. The conversation stays on disk and can be

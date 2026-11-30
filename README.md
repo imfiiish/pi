@@ -44,6 +44,29 @@ npm start -- --open
 
 开发时可用 `npm run dev`（`node --watch`），修改前端文件后刷新浏览器即可。
 
+## 打包成单文件可执行（piguin）
+
+```bash
+npm run build:binary              # → dist/piguin（约 77 MB，自带 Node 运行时）
+npm run build:binary -- --install # 同时安装到 ~/.local/bin/piguin
+```
+
+`dist/piguin` 是单文件可执行程序（Node SEA），内嵌了 `server.mjs`、`public/` 和 `node_modules`。
+第一次运行时会把运行时解压到 `~/.cache/piguin/<build id>/`（可用 `PIGUIN_CACHE_DIR` 改位置），之后直接复用；
+超过 30 天没用的旧版本会自动清理。
+
+所以可以把它拷到任何地方，在任何目录下直接启动：
+
+```bash
+cd ~/some/project
+piguin                 # 默认监听 3141，工作目录就是当前目录
+piguin -p 8080 --open
+```
+
+> `--install` 会写入 `~/.local/bin`；如果该目录不在 PATH 里，在 `~/.config/fish/config.fish`（或 `~/.bashrc`）中加一行即可：
+> `contains $HOME/.local/bin $PATH; or set -gx PATH $HOME/.local/bin $PATH`
+> 重新构建后旧版本缓存目录会自动过期清理，无需手动删除。
+
 ## 工作原理
 
 ```
