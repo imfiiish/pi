@@ -64,6 +64,8 @@
 						<label class="select-wrap narrow" title="Thinking level">
 							<select id="thinking-select" aria-label="Thinking level"></select>
 						</label>
+						<button id="btn-clone" class="ghost-btn" title="Clone this session into a new session file">Clone</button>
+						<button id="btn-tree" class="ghost-btn" title="Browse the session tree">Tree</button>
 						<button id="btn-compact" class="ghost-btn" title="Compact the conversation context">Compact</button>
 						<button id="btn-export" class="ghost-btn" title="Export this session as HTML">Export</button>
 					</div>
@@ -116,6 +118,31 @@
 
 				<div id="stats" class="stats"></div>
 			</main>
+		</div>
+
+		<div id="tree-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="tree-title">
+			<div class="modal-backdrop" data-close-tree></div>
+			<div class="modal-card">
+				<header class="modal-head">
+					<div>
+						<h2 id="tree-title">Session tree</h2>
+						<p id="tree-sub" class="modal-sub"></p>
+					</div>
+					<button id="tree-close" class="icon-btn" title="Close" aria-label="Close">✕</button>
+				</header>
+				<div class="tree-tools">
+					<input id="tree-filter" class="tree-filter" type="search" placeholder="Filter entries…" spellcheck="false" />
+					<span id="tree-count" class="tree-count"></span>
+				</div>
+				<div id="tree-list" class="tree-list"></div>
+				<footer class="modal-foot">
+					<label class="tree-option">
+						<input type="checkbox" id="tree-summarize" />
+						<span>Summarize the abandoned branch</span>
+					</label>
+					<span id="tree-note" class="modal-note">Click an entry to move the leaf there.</span>
+				</footer>
+			</div>
 		</div>
 
 		<div id="toast" class="toast hidden" role="status"></div>

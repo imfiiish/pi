@@ -9,6 +9,8 @@
 - **流式对话**：文本、思考过程、工具调用、工具结果实时渲染，Markdown + 代码块 + 复制按钮。
 - **工具可视化**：`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls` 等工具以卡片展示，结果可折叠；`edit` 显示彩色 diff，`bash` 显示命令和输出。
 - **会话管理**：侧边栏列出当前工作目录的历史会话，可新建、切换、重命名；会话持久化在 Pi 默认的 `~/.pi/agent/sessions`，CLI 里也能继续。
+- **Clone（克隆）**：把当前分支复制成一个新的会话文件继续对话，原会话保持不变。
+- **Tree（会话树）**：以列表展示会话的整棵树（用户/助手/工具/压缩/分支摘要等），可搜索、跳转到任意节点继续；可选让模型总结被放弃的分支。
 - **模型与思考等级**：下拉框切换可用模型、thinking level（`off` / `low` / `high` / `max` 等，由模型能力决定）。
 - **运行控制**：中止当前运行、手动 compact 上下文、导出会话为独立 HTML。
 - **排队消息**：Pi 工作时继续发送消息，可选择 `follow up`（等当前任务结束）或 `steer`（当前回合结束后插入）。
@@ -75,6 +77,7 @@ piguin -p 8080 --open
 
 - `server.mjs` 用 SDK 的 `createAgentSession()` 为每个打开的会话创建 `AgentSession`，并订阅 `AgentSessionEvent`。
 - 浏览器通过 `GET /api/sessions/:key/events` 建立 SSE 连接接收事件；`POST /api/sessions/:key/prompt` 发送消息，`/abort`、`/compact`、`/model`、`/thinking` 控制运行。
+- 克隆用 SDK 的 `SessionManager.createBranchedSession()` 生成新文件后重建 `AgentSession`；会话树用 `SessionManager.getTree()` 渲染，跳转走 `AgentSession.navigateTree()`（同一文件内移动 leaf）。
 - 会话按需加载，10 分钟无人连接后自动从内存释放（磁盘文件保留，可随时从侧边栏重新打开）。
 - 前端是零构建的原生 ES modules，`marked` 渲染 Markdown，`DOMPurify` 清洗 HTML，`highlight.js`（`public/vendor/`）做代码高亮，`express` 直接托管 `node_modules` 里的两个 ESM 文件。
 - 对话区的视觉与交互沿用 pi-RPC 的样式：头像 + 消息体、用户气泡、思考卡片、带图标/状态/折叠的工具卡片、带语言栏和复制按钮的代码块。

@@ -196,7 +196,14 @@ async function createSessionRecord({ sessionPath } = {}) {
 	};
 	sessions.set(record.key, record);
 
-	record.unsubscribe = session.subscribe((event) => {
+	record.unsubscribe = subscribeSession(record, session);
+	await bindSessionExtensions(session);
+	record.fallbackMessage = modelFallbackMessage;
+	return record;
+}
+
+function subscribeSession(record, session) {
+	return session.subscribe((event) => {
 		record.lastActivity = Date.now();
 		if ((event.type === "message_start" || event.type === "message_end") && event.message?.role === "system") {
 			return;
@@ -212,7 +219,9 @@ async function createSessionRecord({ sessionPath } = {}) {
 		}
 		broadcast(record, { type: "event", event });
 	});
+}
 
+async function bindSessionExtensions(session) {
 	try {
 		await session.bindExtensions({
 			mode: "rpc",
@@ -221,9 +230,87 @@ async function createSessionRecord({ sessionPath } = {}) {
 	} catch (error) {
 		console.error("[pi-web] Failed to bind extensions:", errorMessage(error));
 	}
+}
 
+/** Swap the AgentSession behind a record to another session file (clone / fork). */
+async function replaceSession(record, sessionPath) {
+	const manager = SessionManager.open(sessionPath);
+	const { session, modelFallbackMessage } = await createAgentSession({
+		cwd: CWD,
+		modelRuntime,
+		sessionManager: manager,
+	});
+
+	const previous = record.session;
+	record.unsubscribe?.();
+	record.session = session;
 	record.fallbackMessage = modelFallbackMessage;
+	record.unsubscribe = subscribeSession(record, session);
+	await bindSessionExtensions(session);
+	try {
+		previous.dispose();
+	} catch (error) {
+		console.error("[pi-web] Session dispose failed:", errorMessage(error));
+	}
+	broadcast(record, { type: "snapshot", state: serializeState(record) });
 	return record;
+}
+
+function entryPreview(entry) {
+	if (entry.type === "message") {
+		const content = entry.message?.content;
+		const blocks = Array.isArray(content) ? content : [];
+		const text = blocks
+			.filter((block) => block?.type === "text")
+			.map((block) => block.text)
+			.join("\n")
+			.trim();
+		if (text) return text;
+		const call = blocks.find((block) => block?.type === "toolCall");
+		if (call) {
+			const command = call.arguments?.command;
+			const detail = typeof command === "string" ? command : JSON.stringify(call.arguments ?? {});
+			return `${call.name} ${detail}`.trim();
+		}
+		if (blocks.some((block) => block?.type === "image")) return "(image)";
+		return "";
+	}
+	switch (entry.type) {
+		case "model_change":
+			return `${entry.provider}/${entry.modelId}`;
+		case "thinking_level_change":
+			return `thinking: ${entry.thinkingLevel}`;
+		case "compaction":
+			return entry.summary ?? "compaction";
+		case "branch_summary":
+			return entry.summary ?? "branch summary";
+		case "custom_message":
+			return entry.customType ?? "custom message";
+		case "custom":
+			return entry.customType ?? "custom";
+		case "session_info":
+			return entry.name ?? "session name";
+		case "label":
+			return entry.label ?? "";
+		case "context_edit":
+			return "context edit";
+		default:
+			return entry.type ?? "";
+	}
+}
+
+function serializeTreeNode(node, branchIds) {
+	const entry = node.entry;
+	return {
+		id: entry.id,
+		type: entry.type,
+		role: entry.type === "message" ? (entry.message?.role ?? null) : null,
+		timestamp: entry.timestamp ?? null,
+		preview: String(entryPreview(entry) ?? "").slice(0, 300),
+		label: node.label ?? null,
+		active: branchIds.has(entry.id),
+		children: (node.children ?? []).map((child) => serializeTreeNode(child, branchIds)),
+	};
 }
 
 function getRecord(req) {
@@ -494,6 +581,60 @@ app.post("/api/sessions/:key/name", wrap(async (req, res) => {
 	if (typeof name !== "string") throw new HttpError(400, "name is required");
 	record.session.setSessionName(name.trim().slice(0, 120));
 	res.json(serializeState(record));
+}));
+
+app.post("/api/sessions/:key/clone", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const session = record.session;
+	if (session.isStreaming || session.isCompacting || session.isRetrying) {
+		throw new HttpError(409, "Wait for the current run to finish before cloning");
+	}
+	const manager = session.sessionManager;
+	const leafId = manager.getLeafId();
+	const sessionFile = manager.getSessionFile();
+	if (!leafId || !sessionFile || !fs.existsSync(sessionFile)) {
+		throw new HttpError(400, "Send a message before cloning this session");
+	}
+	let clonedPath;
+	try {
+		const source = SessionManager.open(sessionFile, manager.getSessionDir());
+		clonedPath = source.createBranchedSession(leafId);
+	} catch (error) {
+		throw new HttpError(400, errorMessage(error));
+	}
+	if (!clonedPath) throw new HttpError(500, "Failed to create the cloned session");
+	await replaceSession(record, clonedPath);
+	res.json(serializeState(record));
+}));
+
+app.get("/api/sessions/:key/tree", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const manager = record.session.sessionManager;
+	const leafId = manager.getLeafId();
+	const branchIds = new Set((manager.getBranch() ?? []).map((entry) => entry.id));
+	const nodes = manager.getTree().map((node) => serializeTreeNode(node, branchIds));
+	res.json({
+		sessionId: manager.getSessionId(),
+		leafId,
+		nodes,
+	});
+}));
+
+app.post("/api/sessions/:key/tree/navigate", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const session = record.session;
+	const entryId = req.body?.entryId;
+	if (typeof entryId !== "string" || entryId === "") throw new HttpError(400, "entryId is required");
+	const summarize = Boolean(req.body?.summarize);
+	let result;
+	try {
+		result = await session.navigateTree(entryId, summarize ? { summarize: true } : undefined);
+	} catch (error) {
+		throw new HttpError(400, errorMessage(error));
+	}
+	if (result.cancelled) throw new HttpError(409, "Tree navigation was cancelled");
+	broadcast(record, { type: "snapshot", state: serializeState(record) });
+	res.json({ ...serializeState(record), editorText: result.editorText ?? null });
 }));
 
 app.get("/api/sessions/:key/export", wrap(async (req, res) => {

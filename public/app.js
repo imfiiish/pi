@@ -27,6 +27,16 @@ const ui = {
 	thinking: $("#thinking-select"),
 	compact: $("#btn-compact"),
 	exportBtn: $("#btn-export"),
+	cloneBtn: $("#btn-clone"),
+	treeBtn: $("#btn-tree"),
+	treeModal: $("#tree-modal"),
+	treeList: $("#tree-list"),
+	treeClose: $("#tree-close"),
+	treeSummarize: $("#tree-summarize"),
+	treeSub: $("#tree-sub"),
+	treeNote: $("#tree-note"),
+	treeFilter: $("#tree-filter"),
+	treeCount: $("#tree-count"),
 	rename: $("#rename"),
 	newChat: $("#new-chat"),
 	refreshSessions: $("#refresh-sessions"),
@@ -82,6 +92,9 @@ const state = {
 	historyNodes: new WeakMap(),
 	historyRendered: false,
 	pendingSig: "",
+	treeData: null,
+	cloning: false,
+	navigating: false,
 	busy: false,
 	pending: { steering: [], followUp: [] },
 	banner: null,
@@ -1145,6 +1158,8 @@ function updateBusyControls() {
 		: "Enter to send · Shift+Enter for a newline · paste or drop images to attach";
 	if (ui.hint.textContent !== hint) ui.hint.textContent = hint;
 	ui.compact.disabled = !state.key || busy;
+	ui.cloneBtn.disabled = !state.key || busy || state.cloning;
+	ui.treeBtn.disabled = !state.key;
 	ui.attach.disabled = !state.key;
 }
 
@@ -1483,6 +1498,7 @@ async function refreshSessions(sessions) {
 }
 
 async function openSession({ sessionPath } = {}) {
+	closeTree();
 	state.sending = false;
 	state.busy = false;
 	state.streaming = null;
@@ -1800,6 +1816,124 @@ function onExport() {
 	window.location.href = `/api/sessions/${state.key}/export`;
 }
 
+// ---------------------------------------------------------------------------
+// Clone & session tree
+// ---------------------------------------------------------------------------
+
+async function cloneSession() {
+	if (!state.key || state.busy || state.cloning) return;
+	state.cloning = true;
+	ui.cloneBtn.disabled = true;
+	try {
+		const snapshot = await api(`/api/sessions/${state.key}/clone`, { method: "POST" });
+		applySnapshot(snapshot);
+		await refreshSessions();
+		toast("Session cloned into a new file");
+	} catch (error) {
+		toast(error.message);
+	} finally {
+		state.cloning = false;
+		updateBusyControls();
+	}
+}
+
+function flattenTree(nodes, depth = 0, out = []) {
+	for (const node of nodes ?? []) {
+		out.push({ node, depth });
+		flattenTree(node.children, depth + 1, out);
+	}
+	return out;
+}
+
+function treeRoleLabel(node) {
+	if (node.role) return node.role;
+	return String(node.type ?? "entry").replace(/_/g, " ");
+}
+
+async function openTree() {
+	if (!state.key) return;
+	ui.treeModal.classList.remove("hidden");
+	ui.treeNote.textContent = "Click an entry to move the leaf there.";
+	ui.treeSub.textContent = state.snapshot?.sessionFile ?? "";
+	ui.treeFilter.value = "";
+	ui.treeList.replaceChildren(el("div", "tree-empty", "Loading…"));
+	try {
+		const data = await api(`/api/sessions/${state.key}/tree`);
+		state.treeData = data;
+		renderTreeRows();
+	} catch (error) {
+		ui.treeList.replaceChildren(el("div", "tree-empty", error.message));
+	}
+}
+
+function renderTreeRows() {
+	const data = state.treeData;
+	if (!data) return;
+	const all = flattenTree(data.nodes);
+	const query = ui.treeFilter.value.trim().toLowerCase();
+	const flat = query
+		? all.filter(({ node }) =>
+				`${treeRoleLabel(node)} ${node.preview ?? ""} ${node.label ?? ""}`.toLowerCase().includes(query),
+			)
+		: all;
+	ui.treeCount.textContent = query ? `${flat.length} / ${all.length}` : `${all.length} entries`;
+
+	if (flat.length === 0) {
+		ui.treeList.replaceChildren(el("div", "tree-empty", all.length === 0 ? "This session has no entries yet." : "No matching entries."));
+		return;
+	}
+	const rows = flat.map(({ node, depth }) => {
+		const row = el("button", "tree-row");
+		row.type = "button";
+		row.dataset.entryId = node.id;
+		row.style.paddingLeft = `${10 + Math.min(depth, 10) * 18}px`;
+		row.title = node.preview || node.label || node.type;
+		if (node.active) row.classList.add("active");
+		if (node.id === data.leafId) row.classList.add("leaf");
+
+		row.appendChild(el("span", "tree-rail", node.id === data.leafId ? "◉" : node.active ? "●" : depth > 0 ? "└" : "○"));
+		row.appendChild(el("span", `tree-role role-${node.role ?? node.type}`, treeRoleLabel(node)));
+		row.appendChild(el("span", "tree-text", node.preview || node.label || "(no text)"));
+		if (node.label) row.appendChild(el("span", "tree-label", node.label));
+		row.appendChild(el("span", "tree-meta", node.timestamp ? timeAgo(node.timestamp) : ""));
+		return row;
+	});
+	ui.treeList.replaceChildren(...rows);
+	const current = ui.treeList.querySelector(".tree-row.leaf") ?? ui.treeList.querySelector(".tree-row.active");
+	current?.scrollIntoView({ block: "nearest" });
+}
+
+function closeTree() {
+	ui.treeModal.classList.add("hidden");
+}
+
+async function navigateTree(entryId) {
+	if (!state.key || state.navigating) return;
+	state.navigating = true;
+	const summarize = ui.treeSummarize.checked;
+	ui.treeNote.textContent = summarize ? "Summarizing the abandoned branch…" : "Navigating…";
+	try {
+		const snapshot = await api(`/api/sessions/${state.key}/tree/navigate`, {
+			method: "POST",
+			body: { entryId, summarize },
+		});
+		closeTree();
+		applySnapshot(snapshot);
+		if (snapshot.editorText && !ui.input.value.trim()) {
+			ui.input.value = snapshot.editorText;
+			autosize();
+			updateBusyControls();
+		}
+		toast("Moved to the selected point");
+		refreshSessions();
+	} catch (error) {
+		ui.treeNote.textContent = error.message;
+		toast(error.message);
+	} finally {
+		state.navigating = false;
+	}
+}
+
 function openSidebar() {
 	ui.sidebar.classList.add("open");
 	ui.scrim.classList.add("visible");
@@ -1822,6 +1956,22 @@ function wire() {
 	ui.rename.addEventListener("click", () => onRename());
 	ui.exportBtn.addEventListener("click", onExport);
 	ui.compact.addEventListener("click", onCompact);
+	ui.cloneBtn.addEventListener("click", cloneSession);
+	ui.treeBtn.addEventListener("click", openTree);
+	ui.treeClose.addEventListener("click", closeTree);
+	ui.treeModal.addEventListener("click", (event) => {
+		if (event.target.closest("[data-close-tree]")) closeTree();
+	});
+	ui.treeFilter.addEventListener("input", () => renderTreeRows());
+	ui.treeList.addEventListener("click", (event) => {
+		const row = event.target.closest(".tree-row");
+		if (!row) return;
+		if (row.classList.contains("leaf")) {
+			ui.treeNote.textContent = "Already at this point.";
+			return;
+		}
+		navigateTree(row.dataset.entryId);
+	});
 	ui.model.addEventListener("change", onModelChange);
 	ui.thinking.addEventListener("change", onThinkingChange);
 	ui.queueMode.addEventListener("change", updateBusyControls);
@@ -1940,6 +2090,11 @@ function wire() {
 	});
 
 	document.addEventListener("keydown", (event) => {
+		if (event.key === "Escape" && !ui.treeModal.classList.contains("hidden")) {
+			event.preventDefault();
+			closeTree();
+			return;
+		}
 		if (event.key === "Escape" && state.busy && !event.defaultPrevented) {
 			const active = document.activeElement;
 			if (active === ui.input) return;

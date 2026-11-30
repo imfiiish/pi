@@ -1796,6 +1796,253 @@ details.notice summary::-webkit-details-marker {
 	background-clip: padding-box;
 }
 
+/* ------------------------------------------------------------------ modal */
+
+.modal {
+	position: fixed;
+	inset: 0;
+	z-index: 80;
+	display: grid;
+	place-items: center;
+	padding: 24px;
+}
+
+.modal-backdrop {
+	position: absolute;
+	inset: 0;
+	background: rgba(6, 6, 10, 0.6);
+	backdrop-filter: blur(2px);
+}
+
+.modal-card {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	width: min(720px, 100%);
+	max-height: min(78vh, 760px);
+	background: var(--bg-elev);
+	border: 1px solid var(--border-strong);
+	border-radius: 16px;
+	box-shadow: var(--shadow);
+	overflow: hidden;
+}
+
+.modal-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 14px 16px;
+	border-bottom: 1px solid var(--border);
+}
+
+.modal-head h2 {
+	margin: 0;
+	font-size: 15px;
+	font-weight: 650;
+}
+
+.modal-sub {
+	margin: 3px 0 0;
+	max-width: 560px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-family: var(--mono);
+	font-size: 10px;
+	color: var(--dim);
+}
+
+.tree-tools {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 8px 12px;
+	border-bottom: 1px solid var(--border-soft);
+}
+
+.tree-filter {
+	flex: 1;
+	min-width: 0;
+	padding: 6px 10px;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--bg-inset);
+	color: var(--text);
+	font-size: 12px;
+	outline: none;
+}
+
+.tree-filter:focus {
+	border-color: var(--accent-line);
+}
+
+.tree-filter::placeholder {
+	color: var(--dim);
+}
+
+.tree-count {
+	flex: none;
+	font-family: var(--mono);
+	font-size: 10px;
+	color: var(--dim);
+}
+
+.tree-list {
+	flex: 1;
+	min-height: 0;
+	overflow: auto;
+	padding: 6px;
+}
+
+.tree-empty {
+	padding: 32px 16px;
+	text-align: center;
+	font-size: 12px;
+	color: var(--muted);
+}
+
+.tree-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	padding: 7px 10px;
+	border: 1px solid transparent;
+	border-radius: 8px;
+	background: none;
+	color: var(--text-soft);
+	text-align: left;
+	cursor: pointer;
+}
+
+.tree-row:hover {
+	background: var(--bg-hover);
+}
+
+.tree-row.active .tree-text {
+	color: var(--text);
+}
+
+.tree-row.active .tree-rail,
+.tree-row.active .tree-role {
+	color: var(--accent);
+}
+
+.tree-row.leaf {
+	border-color: var(--accent-line);
+	background: var(--accent-soft);
+}
+
+.tree-rail {
+	flex: none;
+	width: 14px;
+	font-family: var(--mono);
+	font-size: 11px;
+	color: var(--dim);
+	text-align: center;
+}
+
+.tree-row.active .tree-rail,
+.tree-row.leaf .tree-rail {
+	color: var(--accent);
+}
+
+.tree-role {
+	flex: none;
+	padding: 1px 7px;
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	font-family: var(--mono);
+	font-size: 9.5px;
+	color: var(--muted);
+	white-space: nowrap;
+}
+
+.tree-role.role-user {
+	color: var(--blue);
+	border-color: rgba(130, 170, 255, 0.3);
+}
+
+.tree-role.role-assistant {
+	color: var(--accent);
+	border-color: var(--accent-line);
+}
+
+.tree-role.role-toolResult {
+	color: var(--green);
+	border-color: rgba(111, 224, 176, 0.3);
+}
+
+.tree-role.role-compaction,
+.tree-role.role-branch_summary {
+	color: var(--yellow);
+	border-color: rgba(230, 207, 139, 0.3);
+}
+
+.tree-text {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 12px;
+}
+
+.tree-label {
+	flex: none;
+	max-width: 140px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	padding: 1px 6px;
+	border-radius: 5px;
+	background: rgba(230, 207, 139, 0.12);
+	color: var(--yellow);
+	font-family: var(--mono);
+	font-size: 9.5px;
+}
+
+.tree-meta {
+	flex: none;
+	font-family: var(--mono);
+	font-size: 9.5px;
+	color: var(--dim);
+}
+
+.modal-foot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 9px 16px;
+	border-top: 1px solid var(--border);
+	background: var(--bg-soft);
+}
+
+.tree-option {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: 11.5px;
+	color: var(--muted);
+	cursor: pointer;
+	user-select: none;
+}
+
+.tree-option input {
+	accent-color: var(--accent);
+}
+
+.modal-note {
+	font-size: 10.5px;
+	color: var(--dim);
+	text-align: right;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
 /* --------------------------------------------------------------- responsive */
 
 @media (max-width: 1100px) {
@@ -1865,6 +2112,14 @@ details.notice summary::-webkit-details-marker {
 
 	.topbar {
 		gap: 8px;
+	}
+
+	.modal {
+		padding: 12px;
+	}
+
+	.modal-card {
+		max-height: 86vh;
 	}
 }
 
