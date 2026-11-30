@@ -21,6 +21,7 @@ const ui = {
 	live: $("#live"),
 	pending: $("#pending"),
 	messages: $("#messages"),
+	scrollBottom: $("#scroll-bottom"),
 	banner: $("#banner"),
 	bannerText: $("#banner-text"),
 	model: $("#model-select"),
@@ -82,6 +83,9 @@ const THINKING_LABELS = {
 	max: "max",
 };
 const IMAGE_RE = /^image\/(png|jpeg|webp|gif|bmp)$/;
+const DONE = Symbol("done");
+const mdHtmlCache = new Map();
+const highlightCache = new Map();
 
 // ---------------------------------------------------------------------------
 // State
@@ -96,6 +100,7 @@ const state = {
 	messages: [],
 	streaming: null,
 	liveTools: new Map(),
+	toolCards: new Map(),
 	liveFrame: null,
 	historyNodes: new WeakMap(),
 	historyRendered: false,
@@ -116,6 +121,7 @@ const state = {
 	refreshTimer: null,
 	sessionRefreshTimer: null,
 	sending: false,
+	toolTimers: new Map(),
 };
 
 // ---------------------------------------------------------------------------
@@ -182,6 +188,150 @@ function reuseMessages(previous, incoming) {
 		if (index < 0) return message;
 		return list.splice(index, 1)[0];
 	});
+}
+
+function cloneMessage(message) {
+	if (typeof structuredClone === "function") {
+		try {
+			return structuredClone(message);
+		} catch {
+			/* fall through */
+		}
+	}
+	try {
+		return JSON.parse(JSON.stringify(message));
+	} catch {
+		return message;
+	}
+}
+
+function pendingAssistant() {
+	for (let index = state.messages.length - 1; index >= 0; index--) {
+		const message = state.messages[index];
+		if (message?.role === "assistant" && message.stopReason === "pending") return message;
+	}
+	return null;
+}
+
+function assistantNeedsLive(message) {
+	if (!message || message.role !== "assistant") return false;
+	if (message.stopReason === "pending") return true;
+	const calls = (message.content ?? []).filter((block) => block?.type === "toolCall" && block.id);
+	if (calls.length === 0) return false;
+	const results = new Set(
+		state.messages.filter((entry) => entry.role === "toolResult" && entry.toolCallId).map((entry) => entry.toolCallId),
+	);
+	return calls.some((call) => !results.has(call.id));
+}
+
+function ensureStreamingMessage(timestamp) {
+	if (state.streaming) return state.streaming;
+	const pending = pendingAssistant();
+	if (pending && (!timestamp || pending.timestamp === timestamp)) {
+		state.streaming = cloneMessage(pending);
+		return state.streaming;
+	}
+	state.streaming = {
+		role: "assistant",
+		content: [],
+		timestamp: timestamp || Date.now(),
+		model: state.snapshot?.model?.id || "",
+		usage: null,
+		stopReason: "pending",
+	};
+	return state.streaming;
+}
+
+function commitStreaming() {
+	const message = state.streaming;
+	if (!message) return;
+	upsertMessage(message);
+	state.streaming = null;
+}
+
+function blockAt(message, index, type) {
+	if (!Array.isArray(message.content)) message.content = [];
+	let block = message.content[index];
+	if (!block || block.type !== type) {
+		if (type === "text") block = { type: "text", text: "" };
+		else if (type === "thinking") block = { type: "thinking", thinking: "" };
+		else if (type === "toolCall") {
+			block = { type: "toolCall", id: `tool-${index}`, name: "tool", arguments: {} };
+		} else {
+			block = { type };
+		}
+		message.content[index] = block;
+	}
+	return block;
+}
+
+function applyAssistantDelta(event) {
+	const update = event.assistantMessageEvent;
+	if (!update) return;
+	if (state.streaming && event.messageTimestamp && state.streaming.timestamp !== event.messageTimestamp) {
+		commitStreaming();
+	}
+	const message = ensureStreamingMessage(event.messageTimestamp);
+	const index = Number.isInteger(update.contentIndex) ? update.contentIndex : (Array.isArray(message.content) ? message.content.length : 0);
+
+	switch (update.type) {
+		case "text_start": {
+			blockAt(message, index, "text");
+			break;
+		}
+		case "text_delta": {
+			const block = blockAt(message, index, "text");
+			block.text = (block.text || "") + (update.delta || "");
+			break;
+		}
+		case "text_end": {
+			const block = blockAt(message, index, "text");
+			if (typeof update.content === "string") block.text = update.content;
+			block[DONE] = true;
+			break;
+		}
+		case "thinking_start": {
+			blockAt(message, index, "thinking");
+			break;
+		}
+		case "thinking_delta": {
+			const block = blockAt(message, index, "thinking");
+			block.thinking = (block.thinking || "") + (update.delta || "");
+			break;
+		}
+		case "thinking_end": {
+			const block = blockAt(message, index, "thinking");
+			if (typeof update.content === "string") block.thinking = update.content;
+			block[DONE] = true;
+			break;
+		}
+		case "toolcall_start": {
+			const block = blockAt(message, index, "toolCall");
+			if (update.id) block.id = update.id;
+			if (update.toolName) block.name = update.toolName;
+			if (update.arguments && typeof update.arguments === "object") block.arguments = update.arguments;
+			block.rawArgs = block.rawArgs || "";
+			break;
+		}
+		case "toolcall_delta": {
+			const block = blockAt(message, index, "toolCall");
+			if (update.id) block.id = update.id;
+			if (update.toolName) block.name = update.toolName;
+			block.rawArgs = (block.rawArgs || "") + (update.delta || "");
+			break;
+		}
+		case "toolcall_end": {
+			if (update.toolCall && typeof update.toolCall === "object") {
+				message.content[index] = { ...update.toolCall, [DONE]: true };
+			} else {
+				const block = blockAt(message, index, "toolCall");
+				block[DONE] = true;
+			}
+			break;
+		}
+		default:
+			break;
+	}
 }
 
 function formatDuration(ms) {
@@ -296,13 +446,23 @@ function languageOfPath(filePath) {
 
 function highlightCode(code, lang, auto = false) {
 	const value = String(code ?? "");
+	const key = `${lang || ""}|${auto ? 1 : 0}|${value}`;
+	if (value.length <= 60_000) {
+		const cached = highlightCache.get(key);
+		if (cached !== undefined) return cached;
+	}
+	let html = escapeHtml(value);
 	try {
-		if (lang && window.hljs?.getLanguage(lang)) return window.hljs.highlight(value, { language: lang }).value;
-		if (auto && window.hljs && value.length < 30_000) return window.hljs.highlightAuto(value).value;
+		if (lang && window.hljs?.getLanguage(lang)) html = window.hljs.highlight(value, { language: lang }).value;
+		else if (auto && window.hljs && value.length < 30_000) html = window.hljs.highlightAuto(value).value;
 	} catch {
 		/* fall through to plain text */
 	}
-	return escapeHtml(value);
+	if (value.length <= 60_000) {
+		if (highlightCache.size >= 200) highlightCache.delete(highlightCache.keys().next().value);
+		highlightCache.set(key, html);
+	}
+	return html;
 }
 
 function sanitizeHref(value) {
@@ -348,8 +508,19 @@ marked.use({
 });
 
 function markdownHtml(text) {
-	const html = marked.parse(String(text ?? ""));
-	return DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
+	const key = String(text ?? "");
+	const cached = mdHtmlCache.get(key);
+	if (cached !== undefined) return cached;
+	let html;
+	try {
+		html = marked.parse(key);
+	} catch {
+		html = `<pre>${escapeHtml(key)}</pre>`;
+	}
+	html = DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
+	if (mdHtmlCache.size >= 320) mdHtmlCache.delete(mdHtmlCache.keys().next().value);
+	mdHtmlCache.set(key, html);
+	return html;
 }
 
 function markdownBlock(text, extra = "") {
@@ -358,23 +529,45 @@ function markdownBlock(text, extra = "") {
 	return div;
 }
 
-function thinkingHtml(part) {
-	const text = part.thinking ?? "";
-	const redacted = part.redacted;
-	return (
+function ensureThinkingShell(details) {
+	if (details.__body) return;
+	details.innerHTML =
 		`<summary>${icon("brain")}<span class="think-label">Thinking</span>` +
-		`<span class="think-meta">${redacted ? "redacted" : `${text.length} chars`}</span></summary>` +
-		`<div class="thinking-body markdown">${redacted ? "Thinking content is redacted." : markdownHtml(text)}</div>`
-	);
+		`<span class="spinner" hidden></span><span class="think-meta"></span></summary>` +
+		`<div class="thinking-body markdown"></div>`;
+	details.__body = details.querySelector(".thinking-body");
+	details.__meta = details.querySelector(".think-meta");
+	details.__spinner = details.querySelector(".spinner");
 }
 
-function updateThinkingNode(details, part) {
+function updateThinkingNode(details, part, streaming = false) {
+	ensureThinkingShell(details);
 	const text = part.thinking ?? "";
-	const key = `${part.redacted ? 1 : 0}:${text}`;
+	const redacted = Boolean(part.redacted);
+	const done = !streaming || Boolean(part[DONE]);
+	const key = `${redacted ? 1 : 0}:${done ? 1 : 0}:${text}`;
 	if (details.__key === key) return;
 	details.__key = key;
-	// Keep the `open` state on <details> so streaming updates don't collapse it.
-	details.innerHTML = thinkingHtml(part);
+
+	if (details.__meta) {
+		details.__meta.textContent = redacted ? "redacted" : `${text.length} chars`;
+	}
+	if (details.__spinner) details.__spinner.hidden = !streaming || done || redacted;
+
+	const body = details.__body;
+	if (!body) return;
+	if (redacted) {
+		body.textContent = "Thinking content is redacted.";
+		details.__renderedText = null;
+	} else if (!done) {
+		// Streaming thinking is plain text: no markdown parser, no sanitizer, no
+		// reflow of the whole block on every token.
+		body.textContent = text;
+		details.__renderedText = null;
+	} else if (details.__renderedText !== text) {
+		body.innerHTML = markdownHtml(text);
+		details.__renderedText = text;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -463,8 +656,9 @@ function toolIconName(name) {
 	}
 }
 
-function toolStatusHtml({ running, hasResult, isError, durationMs, output }) {
+function toolStatusHtml({ running, preparing, hasResult, isError, durationMs, output }) {
 	if (running) return `<span class="spinner"></span><span>running</span>`;
+	if (preparing) return `<span class="spinner"></span><span>preparing</span>`;
 	const lines = output ? String(output).replace(/\n$/, "").split("\n").length : 0;
 	const lineInfo = lines ? `<span>${lines} lines</span>` : "";
 	const dur = durationMs ? `<span>${formatDuration(durationMs)}</span>` : "";
@@ -538,9 +732,16 @@ function argsBlock(args) {
 	return `<div class="tool-args">${escapeHtml(JSON.stringify(args ?? {}, null, 2))}</div>`;
 }
 
-function toolBodyHtml({ name, args, result, partial, running, isError }) {
+function toolBodyHtml({ name, args, result, partial, running, isError, rawArgs = "" }) {
 	const output = resultText(result) || partial || "";
 	let html = "";
+
+	if (rawArgs && !result && !running) {
+		return (
+			`<div class="tool-args">Generating arguments…</div>` +
+			`<pre class="tool-raw">${escapeHtml(rawArgs)}</pre>`
+		);
+	}
 
 	switch (name) {
 		case "bash":
@@ -626,27 +827,44 @@ function toolCard(call, result, live) {
 	return details;
 }
 
+function argsSignature(args) {
+	if (!args || typeof args !== "object") return "";
+	const parts = [];
+	for (const key of Object.keys(args).sort()) {
+		const value = args[key];
+		if (typeof value === "string") parts.push(`${key}:${value.length}`);
+		else if (Array.isArray(value)) parts.push(`${key}:[${value.length}]`);
+		else parts.push(`${key}:${typeof value}`);
+	}
+	return parts.join(",");
+}
+
 // Patches an existing card in place so streaming tool output does not flicker or
 // collapse the card the user opened.
 function updateToolCard(details, call, result, live, { initial = false } = {}) {
 	const name = call?.name ?? live?.toolName ?? "tool";
 	const args = (call?.arguments && typeof call.arguments === "object" ? call.arguments : live?.args) ?? {};
+	const effectiveResult = result ?? live?.result ?? null;
 	const running = live?.status === "running";
-	const isError = Boolean(result?.isError) || live?.status === "error";
-	const status = running ? "running" : isError ? "error" : result ? "success" : "pending";
-	const durationMs = live?.durationMs ?? result?.durationMs;
+	const isError = Boolean(effectiveResult?.isError) || live?.status === "error";
+	const status = running ? "running" : isError ? "error" : effectiveResult ? "success" : "pending";
+	const durationMs = live?.durationMs ?? effectiveResult?.durationMs;
 	const partial = live?.output ?? "";
-	const output = resultText(result) || partial;
+	const output = resultText(effectiveResult) || partial;
+	const rawArgs = call?.rawArgs ?? live?.rawArgs ?? "";
 	const summary = toolSummary(name, args);
 	const sig = [
 		status,
 		name,
 		summary,
+		argsSignature(args),
+		rawArgs.length,
+		rawArgs.slice(-48),
 		durationMs ?? "",
 		output.length,
 		output.slice(-48),
-		result?.details?.diff ? result.details.diff.length : "",
-		result ? result.timestamp ?? 1 : 0,
+		effectiveResult?.details?.diff ? effectiveResult.details.diff.length : "",
+		effectiveResult ? effectiveResult.timestamp ?? 1 : 0,
 	].join("|");
 	if (!initial && details.__sig === sig) return;
 
@@ -654,9 +872,13 @@ function updateToolCard(details, call, result, live, { initial = false } = {}) {
 	details.__sig = sig;
 	details.className = `tool ${status}`;
 	details.dataset.status = status;
-	if (call?.id || result?.toolCallId) details.dataset.toolcallid = call?.id ?? result?.toolCallId;
+	const toolCallId = call?.id ?? effectiveResult?.toolCallId ?? live?.toolCallId;
+	if (toolCallId) {
+		details.dataset.toolcallid = toolCallId;
+		state.toolCards.set(toolCallId, details);
+	}
 	if (initial) {
-		if (status === "running" || status === "error") details.open = true;
+		if (status === "running" || status === "error" || status === "pending") details.open = true;
 	} else if ((status === "running" && previous !== "running") || (status === "error" && previous !== "error")) {
 		details.open = true;
 	}
@@ -670,7 +892,14 @@ function updateToolCard(details, call, result, live, { initial = false } = {}) {
 		icon(toolIconName(name)) +
 		`<span class="tool-name">${escapeHtml(name)}</span>` +
 		`<span class="tool-summary" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>` +
-		`<span class="tool-status">${toolStatusHtml({ running, hasResult: Boolean(result), isError, durationMs, output })}</span>` +
+		`<span class="tool-status">${toolStatusHtml({
+			running,
+			preparing: status === "pending" && Boolean(rawArgs),
+			hasResult: Boolean(effectiveResult),
+			isError,
+			durationMs,
+			output,
+		})}</span>` +
 		icon("chevron", "tool-chevron");
 
 	let body = details.querySelector(":scope > .tool-body");
@@ -678,7 +907,36 @@ function updateToolCard(details, call, result, live, { initial = false } = {}) {
 		body = el("div", "tool-body");
 		details.appendChild(body);
 	}
-	body.innerHTML = toolBodyHtml({ name, args, result, partial, running, isError });
+	body.innerHTML = toolBodyHtml({
+		name,
+		args,
+		result: effectiveResult,
+		partial,
+		running,
+		isError,
+		rawArgs,
+	});
+}
+
+function findToolCall(toolCallId) {
+	const messages = state.streaming ? [state.streaming, ...state.messages] : state.messages;
+	for (const message of messages) {
+		if (message?.role !== "assistant") continue;
+		for (const block of message.content ?? []) {
+			if (block?.type === "toolCall" && block.id === toolCallId) return block;
+		}
+	}
+	return null;
+}
+
+function refreshToolCard(toolCallId) {
+	const card = state.toolCards.get(toolCallId);
+	if (!card || !card.isConnected) {
+		if (card) state.toolCards.delete(toolCallId);
+		return false;
+	}
+	updateToolCard(card, findToolCall(toolCallId), collectToolResults(state.messages).get(toolCallId), state.liveTools.get(toolCallId));
+	return true;
 }
 
 function bashExecutionCard(message) {
@@ -788,28 +1046,20 @@ function updateAssistantHead(frame, message) {
 		copyButtonHtml();
 }
 
-function visibleBlocks(message) {
-	const blocks = [];
-	for (const block of message.content ?? []) {
-		if (!block) continue;
-		if (block.type === "thinking") {
-			if (block.thinking || block.redacted) blocks.push(block);
-		} else if (block.type === "text") {
-			if (block.text?.trim()) blocks.push(block);
-		} else if (block.type === "toolCall") {
-			blocks.push(block);
-		} else if (block.type === "image" && block.data) {
-			blocks.push(block);
-		}
-	}
-	return blocks;
+function shouldShowBlock(block, streaming) {
+	if (!block) return false;
+	if (block.type === "text") return streaming || Boolean(block.text);
+	if (block.type === "thinking") return streaming || Boolean(block.thinking || block.redacted);
+	if (block.type === "toolCall") return true;
+	if (block.type === "image") return Boolean(block.data);
+	return false;
 }
 
-function createBlockNode(block) {
+function createBlockNode(block, streaming) {
 	if (block.type === "text") return markdownBlock("", "assistant-text");
 	if (block.type === "thinking") {
 		const details = el("details", "thinking");
-		updateThinkingNode(details, block);
+		updateThinkingNode(details, block, streaming);
 		return details;
 	}
 	if (block.type === "toolCall") return toolCard(block, undefined, undefined);
@@ -817,16 +1067,17 @@ function createBlockNode(block) {
 	return el("div");
 }
 
-function updateBlockNode(node, block, toolResults) {
+function updateBlockNode(node, block, toolResults, streaming) {
 	switch (block.type) {
 		case "text": {
-			if (node.__text === block.text) return;
-			node.__text = block.text;
-			node.innerHTML = markdownHtml(block.text);
+			const text = block.text ?? "";
+			if (node.__text === text) return;
+			node.__text = text;
+			node.innerHTML = markdownHtml(text);
 			return;
 		}
 		case "thinking":
-			updateThinkingNode(node, block);
+			updateThinkingNode(node, block, streaming);
 			return;
 		case "toolCall":
 			updateToolCard(node, block, toolResults.get(block.id), state.liveTools.get(block.id));
@@ -843,28 +1094,48 @@ function updateBlockNode(node, block, toolResults) {
 	}
 }
 
-function syncAssistantContent(frame, message, toolResults, streaming) {
-	const blocks = visibleBlocks(message);
-	const content = frame.content;
-
-	while (frame.blocks.length > blocks.length) {
-		const node = frame.blocks.pop();
-		node.remove();
+function reconcileBlockNodes(content, nodes) {
+	let cursor = content.firstElementChild;
+	for (const node of nodes) {
+		if (node === cursor) {
+			cursor = cursor.nextElementSibling;
+			continue;
+		}
+		content.insertBefore(node, cursor);
 	}
+}
+
+function syncAssistantContent(frame, message, toolResults, streaming) {
+	const content = frame.content;
+	const blocks = Array.isArray(message.content) ? message.content : [];
+	const previous = frame.blocks;
+	const next = new Array(blocks.length);
+
 	for (let index = 0; index < blocks.length; index++) {
 		const block = blocks[index];
-		let node = frame.blocks[index];
+		const existing = previous[index];
+		if (!block || !shouldShowBlock(block, streaming)) {
+			if (existing) existing.remove();
+			continue;
+		}
+		let node = existing;
 		if (!node || node.__blockType !== block.type) {
 			if (node) node.remove();
-			node = createBlockNode(block);
+			node = createBlockNode(block, streaming);
 			node.__blockType = block.type;
-			frame.blocks[index] = node;
-			content.insertBefore(node, content.children[index] ?? null);
 		}
-		updateBlockNode(node, block, toolResults);
+		updateBlockNode(node, block, toolResults, streaming);
+		next[index] = node;
 	}
 
-	if (blocks.length === 0 && streaming) {
+	const keep = new Set(next.filter(Boolean));
+	for (const node of previous) {
+		if (node && !keep.has(node)) node.remove();
+	}
+	frame.blocks = next;
+	reconcileBlockNodes(content, next.filter(Boolean));
+
+	if (keep.size === 0 && streaming) {
 		if (!frame.typing) {
 			frame.typing = el("div", "typing");
 			frame.typing.innerHTML = `<span class="spinner"></span><span>Waiting for pi…</span>`;
@@ -986,9 +1257,28 @@ function collectToolResults(messages) {
 
 function visibleMessages() {
 	return state.messages.filter((message) => {
+		if (state.streaming && sameMessage(message, state.streaming)) return false;
 		if (message.role === "assistant" && message.stopReason === "pending") return false;
 		return true;
 	});
+}
+
+function reconcileHistoryNodes(nodes) {
+	const desired = new Set(nodes);
+	let child = ui.history.lastElementChild;
+	while (child) {
+		const previous = child.previousElementSibling;
+		if (!desired.has(child)) child.remove();
+		child = previous;
+	}
+	let cursor = ui.history.firstElementChild;
+	for (const node of nodes) {
+		if (node === cursor) {
+			cursor = cursor.nextElementSibling;
+			continue;
+		}
+		ui.history.insertBefore(node, cursor);
+	}
 }
 
 function renderHistory() {
@@ -1001,6 +1291,11 @@ function renderHistory() {
 		for (const block of message.content ?? []) {
 			if (block?.type === "toolCall" && block.id) renderedCalls.add(block.id);
 		}
+	}
+	// The live assistant message is not in `messages`, but its tool results still
+	// must stay hidden until the turn is committed to history.
+	for (const block of state.streaming?.content ?? []) {
+		if (block?.type === "toolCall" && block.id) renderedCalls.add(block.id);
 	}
 	const renderable = messages.filter(
 		(message) => !(message.role === "toolResult" && renderedCalls.has(message.toolCallId)),
@@ -1016,13 +1311,7 @@ function renderHistory() {
 		state.historyNodes.set(message, { sig, node });
 		return node;
 	});
-	const current = [...ui.history.children];
-	const same = current.length === nodes.length && current.every((node, index) => node === nodes[index]);
-	if (!same) {
-		const hadFocus = ui.history.contains(document.activeElement);
-		ui.history.replaceChildren(...nodes);
-		if (hadFocus) ui.messages.focus({ preventScroll: true });
-	}
+	reconcileHistoryNodes(nodes);
 	ui.empty.classList.toggle("hidden", messages.length > 0 || Boolean(state.streaming));
 }
 
@@ -1047,9 +1336,6 @@ function markAppear(node) {
 }
 
 function renderLive() {
-	if (state.streaming && state.messages.some((message) => sameMessage(message, state.streaming) && message.stopReason !== "pending")) {
-		state.streaming = null;
-	}
 	if (!state.streaming) {
 		if (state.liveFrame || ui.live.childElementCount > 0) {
 			state.liveFrame = null;
@@ -1224,13 +1510,18 @@ function scheduleRender(full = false) {
 		updateBusyControls();
 		updateConnection();
 		maybeScroll();
+		updateScrollButton();
 	}, 40);
 }
 
 function maybeScroll() {
-	if (state.autoScroll) {
-		ui.messages.scrollTop = ui.messages.scrollHeight;
-	}
+	if (state.autoScroll) ui.messages.scrollTop = ui.messages.scrollHeight;
+}
+
+function updateScrollButton() {
+	if (!ui.scrollBottom) return;
+	const far = ui.messages.scrollHeight - ui.messages.scrollTop - ui.messages.clientHeight > 180;
+	ui.scrollBottom.classList.toggle("hidden", !far);
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,11 +1549,24 @@ function applySnapshot(snapshot) {
 		state.streaming = null;
 		state.liveTools.clear();
 		state.liveFrame = null;
+		for (const timer of state.toolTimers.values()) clearTimeout(timer);
+		state.toolTimers.clear();
+	} else if (!state.streaming) {
+		// Reconnect in the middle of a run: hydrate the live message from the
+		// snapshot if the server already has a partial assistant message.
+		for (let index = state.messages.length - 1; index >= 0; index--) {
+			const message = state.messages[index];
+			if (assistantNeedsLive(message)) {
+				state.streaming = cloneMessage(message);
+				break;
+			}
+		}
 	}
 	if (keyChanged) {
 		state.historyNodes = new WeakMap();
 		state.historyRendered = false;
 		state.pendingSig = "";
+		state.toolCards.clear();
 	}
 	if (snapshot.sessionName) state.snapshot.sessionName = snapshot.sessionName;
 	ui.emptyCwd.textContent = snapshot.cwd;
@@ -1278,13 +1582,13 @@ function applySnapshot(snapshot) {
 	updateBusyControls();
 	updateConnection();
 	if (state.autoScroll) scrollToBottom();
+	updateScrollButton();
 }
 
 function scrollToBottom() {
-	requestAnimationFrame(() => {
-		ui.messages.scrollTop = ui.messages.scrollHeight;
-		state.autoScroll = true;
-	});
+	ui.messages.scrollTop = ui.messages.scrollHeight;
+	state.autoScroll = true;
+	updateScrollButton();
 }
 
 function upsertMessage(message) {
@@ -1300,18 +1604,36 @@ function upsertMessage(message) {
 	else state.messages.push(message);
 }
 
+function scheduleToolRender(toolCallId) {
+	if (state.toolTimers.has(toolCallId)) return;
+	state.toolTimers.set(
+		toolCallId,
+		setTimeout(() => {
+			state.toolTimers.delete(toolCallId);
+			if (!refreshToolCard(toolCallId)) scheduleRender();
+		}, 80),
+	);
+}
+
+function clearToolTimer(toolCallId) {
+	const timer = state.toolTimers.get(toolCallId);
+	if (timer) clearTimeout(timer);
+	state.toolTimers.delete(toolCallId);
+}
+
 function handleEvent(event) {
 	switch (event.type) {
 		case "agent_start": {
+			if (state.streaming) commitStreaming();
 			state.busy = true;
-			state.streaming = null;
 			state.liveFrame = null;
 			scheduleRender();
 			break;
 		}
 		case "message_start": {
 			if (event.message?.role === "assistant") {
-				state.streaming = event.message;
+				if (state.streaming && !sameMessage(state.streaming, event.message)) commitStreaming();
+				state.streaming = cloneMessage(event.message);
 				state.busy = true;
 			} else {
 				upsertMessage(event.message);
@@ -1321,7 +1643,11 @@ function handleEvent(event) {
 			break;
 		}
 		case "message_update": {
-			if (event.message?.role === "assistant") {
+			if (event.assistantMessageEvent) {
+				applyAssistantDelta(event);
+				state.busy = true;
+			} else if (event.message?.role === "assistant") {
+				// Compatibility with older servers that still send cumulative messages.
 				state.streaming = event.message;
 				state.busy = true;
 			}
@@ -1329,28 +1655,41 @@ function handleEvent(event) {
 			break;
 		}
 		case "message_end": {
-			if (event.message?.role === "assistant" && state.streaming && sameMessage(state.streaming, event.message)) {
-				state.streaming = null;
+			if (event.message?.role === "assistant") {
+				for (const block of event.message.content ?? []) {
+					if (block && typeof block === "object") block[DONE] = true;
+				}
+				// Keep this message live through tool execution so its tool cards can
+				// still receive streaming updates. It is committed on turn_end.
+				state.streaming = event.message;
 			}
 			upsertMessage(event.message);
 			scheduleRender(true);
-			scheduleStateRefresh();
 			break;
 		}
 		case "turn_end": {
-			upsertMessage(event.message);
+			const live = state.streaming;
+			if (live && (!event.message || !sameMessage(live, event.message))) upsertMessage(live);
+			state.streaming = null;
+			if (event.message) {
+				for (const block of event.message.content ?? []) {
+					if (block && typeof block === "object") block[DONE] = true;
+				}
+				upsertMessage(event.message);
+			}
 			for (const result of event.toolResults ?? []) upsertMessage(result);
 			scheduleRender(true);
 			break;
 		}
 		case "tool_execution_start": {
+			clearToolTimer(event.toolCallId);
 			state.liveTools.set(event.toolCallId, {
 				toolName: event.toolName,
 				args: event.args,
 				status: "running",
 				output: "",
 			});
-			scheduleRender();
+			if (!refreshToolCard(event.toolCallId)) scheduleRender();
 			break;
 		}
 		case "tool_execution_update": {
@@ -1364,15 +1703,19 @@ function handleEvent(event) {
 			if (text) live.output = text;
 			live.status = "running";
 			state.liveTools.set(event.toolCallId, live);
-			scheduleRender();
+			scheduleToolRender(event.toolCallId);
 			break;
 		}
 		case "tool_execution_end": {
+			clearToolTimer(event.toolCallId);
 			const live = state.liveTools.get(event.toolCallId) ?? { toolName: event.toolName, args: event.args };
 			live.status = event.isError ? "error" : "ok";
+			live.result = event.result;
 			live.durationMs = event.durationMs;
+			const output = partialResultText(event.result);
+			if (output) live.output = output;
 			state.liveTools.set(event.toolCallId, live);
-			scheduleRender();
+			if (!refreshToolCard(event.toolCallId)) scheduleRender();
 			break;
 		}
 		case "agent_end": {
@@ -1380,9 +1723,11 @@ function handleEvent(event) {
 			break;
 		}
 		case "agent_settled": {
+			if (state.streaming) commitStreaming();
 			state.busy = false;
-			state.streaming = null;
 			state.liveTools.clear();
+			for (const timer of state.toolTimers.values()) clearTimeout(timer);
+			state.toolTimers.clear();
 			scheduleRender(true);
 			refreshState();
 			scheduleSessionRefresh();
@@ -1522,6 +1867,10 @@ async function openSession({ sessionPath } = {}, { quiet = false } = {}) {
 	state.busy = false;
 	state.streaming = null;
 	state.liveTools.clear();
+	state.toolCards.clear();
+	state.liveFrame = null;
+	for (const timer of state.toolTimers.values()) clearTimeout(timer);
+	state.toolTimers.clear();
 	state.pending = { steering: [], followUp: [] };
 	state.banner = null;
 	closeEvents();
@@ -2063,6 +2412,7 @@ function closeSidebar() {
 function wire() {
 	ui.send.addEventListener("click", () => send());
 	ui.stop.addEventListener("click", () => stop());
+	ui.scrollBottom?.addEventListener("click", () => scrollToBottom());
 	ui.newChat.addEventListener("click", () => openSession({}));
 	ui.refreshSessions.addEventListener("click", () => refreshSessions());
 	ui.rename.addEventListener("click", () => onRename());
@@ -2159,6 +2509,7 @@ function wire() {
 	ui.messages.addEventListener("scroll", () => {
 		const distance = ui.messages.scrollHeight - ui.messages.scrollTop - ui.messages.clientHeight;
 		state.autoScroll = distance < 120;
+		updateScrollButton();
 	});
 
 	ui.changeCwd.addEventListener("click", openWorkspace);

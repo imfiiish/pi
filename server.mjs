@@ -202,6 +202,41 @@ async function createSessionRecord({ sessionPath } = {}) {
 	return record;
 }
 
+// `AgentSession` events carry the cumulative partial message (and the nested
+// assistant event carries another cumulative `partial` snapshot). Sending those
+// on every token makes the SSE stream O(n²). Keep only the delta fields that the
+// browser needs to reconstruct the live message, mirroring pi's RPC wire format.
+function wireMessageUpdate(event) {
+	const update = event.assistantMessageEvent;
+	if (!update) return null;
+	const wire = { type: update.type };
+	for (const key of ["contentIndex", "delta", "content", "reason"]) {
+		if (update[key] !== undefined) wire[key] = update[key];
+	}
+
+	if (update.type === "toolcall_end" && update.toolCall) {
+		wire.toolCall = update.toolCall;
+		wire.id = update.toolCall.id;
+		wire.toolName = update.toolCall.name;
+	}
+	if (update.type === "toolcall_start" || update.type === "toolcall_delta") {
+		const content = update.partial?.content;
+		const block = Array.isArray(content) ? content[update.contentIndex] : undefined;
+		if (block?.type === "toolCall") {
+			wire.id = block.id;
+			wire.toolName = block.name;
+			if (update.type === "toolcall_start" && block.arguments) wire.arguments = block.arguments;
+		}
+	}
+
+	return {
+		type: "message_update",
+		usage: event.usage,
+		messageTimestamp: event.message?.timestamp,
+		assistantMessageEvent: wire,
+	};
+}
+
 function subscribeSession(record, session) {
 	return session.subscribe((event) => {
 		record.lastActivity = Date.now();
@@ -209,6 +244,11 @@ function subscribeSession(record, session) {
 			return;
 		}
 		if (event.type === "entry_appended" && event.entry?.message?.role === "system") {
+			return;
+		}
+		if (event.type === "message_update") {
+			const wire = wireMessageUpdate(event);
+			if (wire) broadcast(record, { type: "event", event: wire });
 			return;
 		}
 		// `agent_end` carries the whole transcript, including the system prompt and tool declarations.

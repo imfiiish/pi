@@ -523,7 +523,6 @@ select:disabled {
 	overflow-x: hidden;
 	overscroll-behavior: contain;
 	padding: 28px 26px 0;
-	scroll-behavior: smooth;
 }
 
 .history,
@@ -784,6 +783,10 @@ select:disabled {
 	margin-top: 12px;
 }
 
+.assistant-text:empty {
+	display: none;
+}
+
 /* Thinking */
 
 .thinking {
@@ -815,6 +818,12 @@ select:disabled {
 	width: 13px;
 	height: 13px;
 	color: var(--accent);
+}
+
+.thinking summary .spinner {
+	width: 11px;
+	height: 11px;
+	border-width: 2px;
 }
 
 .thinking summary .think-meta {
@@ -958,7 +967,8 @@ select:disabled {
 	color: var(--red);
 }
 
-.tool.running .tool-status {
+.tool.running .tool-status,
+.tool.pending .tool-status {
 	color: var(--accent);
 }
 
@@ -1006,6 +1016,22 @@ select:disabled {
 	margin-bottom: 8px;
 	white-space: pre-wrap;
 	word-break: break-word;
+}
+
+.tool-raw {
+	margin: 8px 0 0;
+	padding: 8px 10px;
+	border: 1px solid var(--border-soft);
+	border-radius: 6px;
+	background: var(--code-bg);
+	font-family: var(--mono);
+	font-size: 11px;
+	line-height: 1.55;
+	color: var(--text-soft);
+	white-space: pre-wrap;
+	word-break: break-word;
+	max-height: 240px;
+	overflow: auto;
 }
 
 .tool-output {

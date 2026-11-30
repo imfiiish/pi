@@ -15,6 +15,7 @@
 			<symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" /></symbol>
 			<symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M21.4 11.6 12.3 20.7a6 6 0 0 1-8.5-8.5l8.4-8.4a4 4 0 0 1 5.7 5.7l-8.5 8.4a2 2 0 0 1-2.8-2.8l7.8-7.8" /></symbol>
 			<symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+			<symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6" /></symbol>
 			<symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8" /></symbol>
 			<symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6M8 13h8M8 17h5" /></symbol>
 			<symbol id="i-pencil" viewBox="0 0 24 24"><path d="M17 3a2.8 2.8 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5Z" /></symbol>
@@ -63,6 +64,9 @@
 						<button id="rename" class="icon-btn small" title="Rename session" aria-label="Rename session">✎</button>
 					</div>
 					<div class="topbar-controls">
+						<button id="scroll-bottom" class="icon-btn hidden" title="Scroll to bottom" aria-label="Scroll to bottom">
+							<svg class="icon"><use href="#i-arrow-down"></use></svg>
+						</button>
 						<label class="select-wrap" title="Model">
 							<select id="model-select" aria-label="Model"></select>
 						</label>
