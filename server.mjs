@@ -1,0 +1,595 @@
+#!/usr/bin/env node
+/**
+ * pi Web UI — a local web front end for the Pi coding agent SDK.
+ *
+ * Run:  npm start [-- --cwd /path/to/project --port 3141]
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import express from "express";
+import {
+	createAgentSession,
+	ModelRuntime,
+	SessionManager,
+	VERSION,
+} from "@earendil-works/pi-coding-agent";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// ---------------------------------------------------------------------------
+// CLI arguments
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+	const opts = { port: 3141, host: "127.0.0.1", cwd: process.cwd(), open: false };
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		const next = () => {
+			const value = argv[++i];
+			if (value === undefined) die(`Missing value for ${arg}`);
+			return value;
+		};
+		switch (arg) {
+			case "--port":
+			case "-p":
+				opts.port = Number.parseInt(next(), 10);
+				break;
+			case "--host":
+				opts.host = next();
+				break;
+			case "--cwd":
+			case "-C":
+				opts.cwd = next();
+				break;
+			case "--open":
+				opts.open = true;
+				break;
+			case "--help":
+			case "-h":
+				console.log(`pi web — web UI for the Pi coding agent
+
+Usage: npm start [-- options]
+
+Options:
+  -p, --port <port>   Port to listen on (default: 3141)
+      --host <host>   Host/interface to bind (default: 127.0.0.1)
+  -C, --cwd <dir>     Workspace directory (default: current directory)
+      --open          Open the UI in your browser
+  -h, --help          Show this help`);
+				process.exit(0);
+			default:
+				die(`Unknown option: ${arg}`);
+		}
+	}
+	if (!Number.isInteger(opts.port) || opts.port < 1 || opts.port > 65535) die("Invalid port");
+	return opts;
+}
+
+function die(message) {
+	console.error(`pi web: ${message}`);
+	process.exit(1);
+}
+
+const opts = parseArgs(process.argv.slice(2));
+const CWD = path.resolve(opts.cwd);
+if (!fs.existsSync(CWD) || !fs.statSync(CWD).isDirectory()) die(`Workspace is not a directory: ${CWD}`);
+
+// ---------------------------------------------------------------------------
+// Pi model runtime + model catalog
+// ---------------------------------------------------------------------------
+
+const modelRuntime = await ModelRuntime.create();
+
+let modelsCache = { at: 0, list: [], error: undefined };
+const MODELS_TTL = 10_000;
+
+async function getModels() {
+	if (Date.now() - modelsCache.at < MODELS_TTL) return modelsCache;
+	try {
+		const available = await modelRuntime.getAvailable();
+		const list = available
+			.filter((m) => !m.type || m.type === "chat")
+			.map((m) => ({
+				provider: m.provider,
+				id: m.id,
+				name: m.name || m.id,
+				reasoning: Boolean(m.reasoning),
+				contextWindow: m.contextWindow,
+				maxTokens: m.maxTokens,
+			}))
+			.sort((a, b) => a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name));
+		modelsCache = { at: Date.now(), list, error: undefined };
+	} catch (error) {
+		modelsCache = { at: Date.now(), list: [], error: errorMessage(error) };
+	}
+	return modelsCache;
+}
+
+function modelInfo(model) {
+	if (!model) return null;
+	return {
+		provider: model.provider,
+		id: model.id,
+		name: model.name || model.id,
+		reasoning: Boolean(model.reasoning),
+		contextWindow: model.contextWindow,
+		maxTokens: model.maxTokens,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Session registry
+// ---------------------------------------------------------------------------
+
+/** @type {Map<string, SessionRecord>} */
+const sessions = new Map();
+
+class HttpError extends Error {
+	constructor(status, message) {
+		super(message);
+		this.status = status;
+	}
+}
+
+function errorMessage(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+
+async function listStoredSessions() {
+	try {
+		const infos = await SessionManager.list(CWD);
+		return infos.map((info) => ({
+			id: info.id,
+			path: info.path,
+			name: info.name ?? null,
+			cwd: info.cwd,
+			created: info.created?.toISOString?.() ?? null,
+			modified: info.modified?.toISOString?.() ?? null,
+			messageCount: info.messageCount,
+			firstMessage: info.firstMessage?.slice(0, 300) ?? "",
+		}));
+	} catch (error) {
+		console.error("[pi-web] Failed to list sessions:", errorMessage(error));
+		return [];
+	}
+}
+
+async function resolveSessionPath(sessionPathOrId) {
+	const stored = await listStoredSessions();
+	const match = stored.find((s) => s.path === sessionPathOrId || s.id === sessionPathOrId);
+	if (!match) throw new HttpError(404, "Session not found");
+	return match.path;
+}
+
+async function createSessionRecord({ sessionPath } = {}) {
+	let manager;
+	let path = null;
+	if (sessionPath) {
+		path = await resolveSessionPath(sessionPath);
+		// Never open two AgentSessions on the same JSONL file: they would both append to it.
+		for (const existing of sessions.values()) {
+			if (existing.session.sessionFile === path) return existing;
+		}
+		manager = SessionManager.open(path);
+	} else {
+		manager = SessionManager.create(CWD);
+	}
+
+	const { session, modelFallbackMessage } = await createAgentSession({
+		cwd: CWD,
+		modelRuntime,
+		sessionManager: manager,
+	});
+
+	const record = {
+		key: crypto.randomUUID(),
+		session,
+		clients: new Set(),
+		createdAt: Date.now(),
+		lastActivity: Date.now(),
+		unsubscribe: undefined,
+	};
+	sessions.set(record.key, record);
+
+	record.unsubscribe = session.subscribe((event) => {
+		record.lastActivity = Date.now();
+		if ((event.type === "message_start" || event.type === "message_end") && event.message?.role === "system") {
+			return;
+		}
+		if (event.type === "entry_appended" && event.entry?.message?.role === "system") {
+			return;
+		}
+		// `agent_end` carries the whole transcript, including the system prompt and tool declarations.
+		// The client refreshes authoritative state on settle, so skip the bulk.
+		if (event.type === "agent_end") {
+			broadcast(record, { type: "event", event: { ...event, messages: [] } });
+			return;
+		}
+		broadcast(record, { type: "event", event });
+	});
+
+	try {
+		await session.bindExtensions({
+			mode: "rpc",
+			onError: (error) => console.error(`[extension] ${error.extensionPath} ${error.event}: ${error.error}`),
+		});
+	} catch (error) {
+		console.error("[pi-web] Failed to bind extensions:", errorMessage(error));
+	}
+
+	record.fallbackMessage = modelFallbackMessage;
+	return record;
+}
+
+function getRecord(req) {
+	const record = sessions.get(req.params.key);
+	if (!record) throw new HttpError(404, "Session is not open");
+	record.lastActivity = Date.now();
+	return record;
+}
+
+function serializeState(record) {
+	const session = record.session;
+	let stats;
+	try {
+		stats = session.getSessionStats();
+	} catch {
+		stats = null;
+	}
+	let thinkingLevels = [];
+	try {
+		thinkingLevels = session.getAvailableThinkingLevels();
+	} catch {
+		thinkingLevels = [];
+	}
+	return {
+		key: record.key,
+		cwd: CWD,
+		sessionId: session.sessionId,
+		sessionFile: session.sessionFile ?? null,
+		sessionName: session.sessionName ?? null,
+		model: modelInfo(session.model),
+		thinkingLevel: session.thinkingLevel,
+		thinkingLevels,
+		messages: session.messages.filter((message) => message.role !== "system"),
+		tools: session.getActiveToolNames(),
+		stats,
+		isStreaming: session.isStreaming,
+		isCompacting: session.isCompacting,
+		isRetrying: session.isRetrying,
+		pending: {
+			steering: [...session.getSteeringMessages()],
+			followUp: [...session.getFollowUpMessages()],
+		},
+		fallbackMessage: record.fallbackMessage ?? null,
+	};
+}
+
+function broadcast(record, payload) {
+	if (record.clients.size === 0) return;
+	const frame = `data: ${JSON.stringify(payload)}\n\n`;
+	for (const client of record.clients) {
+		try {
+			client.write(frame);
+		} catch {
+			// The close handler removes dead clients.
+		}
+	}
+}
+
+function closeRecord(record) {
+	record.unsubscribe?.();
+	for (const client of record.clients) {
+		try {
+			client.end();
+		} catch {
+			// ignore
+		}
+	}
+	record.clients.clear();
+	try {
+		record.session.dispose();
+	} catch (error) {
+		console.error("[pi-web] Session dispose failed:", errorMessage(error));
+	}
+	sessions.delete(record.key);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP server
+// ---------------------------------------------------------------------------
+
+const app = express();
+app.disable("x-powered-by");
+app.use(express.json({ limit: "100mb" }));
+app.use((req, res, next) => {
+	res.setHeader(
+		"Content-Security-Policy",
+		"default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; base-uri 'none'; form-action 'self'",
+	);
+	res.setHeader("X-Content-Type-Options", "nosniff");
+	res.setHeader("Referrer-Policy", "no-referrer");
+	next();
+});
+
+const wrap = (handler) => (req, res, next) => {
+	Promise.resolve(handler(req, res, next)).catch((error) => {
+		const status = error instanceof HttpError ? error.status : 500;
+		if (status >= 500) console.error(`[pi-web] ${req.method} ${req.originalUrl}:`, error);
+		if (!res.headersSent) res.status(status).json({ error: errorMessage(error) });
+	});
+};
+
+app.get("/api/bootstrap", wrap(async (_req, res) => {
+	const models = await getModels();
+	res.json({
+		version: VERSION,
+		cwd: CWD,
+		sessionDir: SessionManager.create(CWD).getSessionDir(),
+		models: models.list,
+		modelsError: models.error ?? null,
+		sessions: await listStoredSessions(),
+	});
+}));
+
+app.get("/api/sessions", wrap(async (_req, res) => {
+	res.json({ sessions: await listStoredSessions() });
+}));
+
+app.post("/api/sessions", wrap(async (req, res) => {
+	const sessionPath = typeof req.body?.sessionPath === "string" ? req.body.sessionPath : undefined;
+	const record = await createSessionRecord({ sessionPath });
+	res.json(serializeState(record));
+}));
+
+app.get("/api/sessions/:key", wrap(async (req, res) => {
+	res.json(serializeState(getRecord(req)));
+}));
+
+app.delete("/api/sessions/:key", wrap(async (req, res) => {
+	closeRecord(getRecord(req));
+	res.status(204).end();
+}));
+
+// Server-sent events: one stream per open session.
+app.get("/api/sessions/:key/events", (req, res) => {
+	let record;
+	try {
+		record = getRecord(req);
+	} catch (error) {
+		res.status(error.status ?? 500).json({ error: errorMessage(error) });
+		return;
+	}
+
+	res.writeHead(200, {
+		"Content-Type": "text/event-stream; charset=utf-8",
+		"Cache-Control": "no-cache, no-transform",
+		Connection: "keep-alive",
+		"X-Accel-Buffering": "no",
+	});
+	record.lastActivity = Date.now();
+	res.write("retry: 2000\n\n");
+	res.write(`data: ${JSON.stringify({ type: "snapshot", state: serializeState(record) })}\n\n`);
+	record.clients.add(res);
+
+	const heartbeat = setInterval(() => {
+		try {
+			res.write(": ping\n\n");
+		} catch {
+			// closed
+		}
+	}, 15_000);
+
+	req.on("close", () => {
+		clearInterval(heartbeat);
+		record.clients.delete(res);
+	});
+});
+
+app.post("/api/sessions/:key/prompt", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const session = record.session;
+	const message = req.body?.message;
+	if (typeof message !== "string" || message.trim() === "") {
+		throw new HttpError(400, "Message is required");
+	}
+
+	/** @type {import("@earendil-works/pi-coding-agent").PromptOptions} */
+	const promptOptions = {};
+	const images = req.body?.images;
+	if (Array.isArray(images) && images.length > 0) {
+		promptOptions.images = images.map((image) => {
+			if (!image || typeof image !== "object") throw new HttpError(400, "Invalid image");
+			const { data, mimeType } = image;
+			if (typeof data !== "string" || typeof mimeType !== "string" || !/^image\/(png|jpeg|webp|gif|bmp)$/.test(mimeType)) {
+				throw new HttpError(400, "Invalid image data");
+			}
+			return { type: "image", data, mimeType };
+		});
+	}
+	if (session.isStreaming) {
+		promptOptions.streamingBehavior = req.body?.streamingBehavior === "steer" ? "steer" : "followUp";
+	}
+
+	let replied = false;
+	const reply = (payload) => {
+		if (replied) return;
+		replied = true;
+		if (!res.headersSent) res.json(payload);
+	};
+	promptOptions.preflightResult = (disposition) => reply({ ok: true, disposition });
+
+	session
+		.prompt(message, promptOptions)
+		.then(() => reply({ ok: true, disposition: "finished" }))
+		.catch((error) => {
+			console.error("[pi-web] Prompt failed:", errorMessage(error));
+			reply({ ok: false, error: errorMessage(error) });
+		});
+}));
+
+app.post("/api/sessions/:key/steer", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const message = req.body?.message;
+	if (typeof message !== "string" || message.trim() === "") throw new HttpError(400, "Message is required");
+	const disposition = await record.session.steer(message);
+	res.json({ ok: true, disposition });
+}));
+
+app.post("/api/sessions/:key/abort", wrap(async (req, res) => {
+	const record = getRecord(req);
+	record.session.abortRetry();
+	record.session.abortCompaction();
+	await record.session.abort();
+	res.json({ ok: true });
+}));
+
+app.post("/api/sessions/:key/model", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const { provider, id } = req.body ?? {};
+	if (typeof provider !== "string" || typeof id !== "string") throw new HttpError(400, "provider and id are required");
+	const models = await getModels();
+	if (!models.list.some((m) => m.provider === provider && m.id === id)) {
+		throw new HttpError(404, "Model is not available");
+	}
+	const model = modelRuntime.getModel(provider, id);
+	if (!model) throw new HttpError(404, "Model not found");
+	try {
+		await record.session.setModel(model);
+	} catch (error) {
+		throw new HttpError(400, errorMessage(error));
+	}
+	res.json(serializeState(record));
+}));
+
+app.post("/api/sessions/:key/thinking", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const level = req.body?.level;
+	if (typeof level !== "string") throw new HttpError(400, "level is required");
+	const allowed = record.session.getAvailableThinkingLevels();
+	if (!allowed.includes(level)) throw new HttpError(400, `Unsupported thinking level: ${level}`);
+	record.session.setThinkingLevel(level);
+	res.json(serializeState(record));
+}));
+
+app.post("/api/sessions/:key/compact", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const instructions = typeof req.body?.instructions === "string" ? req.body.instructions : undefined;
+	try {
+		await record.session.compact(instructions);
+		res.json(serializeState(record));
+	} catch (error) {
+		throw new HttpError(400, errorMessage(error));
+	}
+}));
+
+app.post("/api/sessions/:key/name", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const name = req.body?.name;
+	if (typeof name !== "string") throw new HttpError(400, "name is required");
+	record.session.setSessionName(name.trim().slice(0, 120));
+	res.json(serializeState(record));
+}));
+
+app.get("/api/sessions/:key/export", wrap(async (req, res) => {
+	const record = getRecord(req);
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-export-"));
+	const file = path.join(dir, "session.html");
+	try {
+		await record.session.exportToHtml(file);
+	} catch (error) {
+		throw new HttpError(400, errorMessage(error));
+	}
+	const name = `${(record.session.sessionName || "pi-session").replace(/[^\w.-]+/g, "-")}.html`;
+	res.download(file, name, () => {
+		fs.rm(dir, { recursive: true, force: true }, () => {});
+	});
+}));
+
+// ---------------------------------------------------------------------------
+// Static assets
+// ---------------------------------------------------------------------------
+
+const publicDir = path.join(__dirname, "public");
+app.use(express.static(publicDir, { extensions: ["html"] }));
+
+const vendor = {
+	"/vendor/marked.esm.js": "node_modules/marked/lib/marked.esm.js",
+	"/vendor/purify.es.mjs": "node_modules/dompurify/dist/purify.es.mjs",
+};
+for (const [route, file] of Object.entries(vendor)) {
+	app.get(route, (_req, res) => res.sendFile(path.join(__dirname, file)));
+}
+
+app.use((req, res) => {
+	if (req.path.startsWith("/api/")) {
+		res.status(404).json({ error: "Not found" });
+		return;
+	}
+	res.sendFile(path.join(publicDir, "index.html"));
+});
+
+// Release idle sessions that no browser is watching. The conversation stays on disk and can be
+// reopened from the sidebar.
+const IDLE_TIMEOUT_MS = 10 * 60_000;
+const sweeper = setInterval(() => {
+	for (const record of [...sessions.values()]) {
+		if (record.clients.size > 0) continue;
+		if (!record.session.isIdle) continue;
+		if (Date.now() - record.lastActivity < IDLE_TIMEOUT_MS) continue;
+		closeRecord(record);
+	}
+}, 60_000);
+sweeper.unref();
+
+// ---------------------------------------------------------------------------
+// Listen + shutdown
+// ---------------------------------------------------------------------------
+
+const server = app.listen(opts.port, opts.host, () => {
+	const displayHost = opts.host === "0.0.0.0" || opts.host === "::" ? "localhost" : opts.host;
+	const url = `http://${displayHost}:${opts.port}/`;
+	console.log("");
+	console.log("  π  pi web");
+	console.log(`     ${url}`);
+	console.log(`     workspace: ${CWD}`);
+	if (opts.host !== "127.0.0.1" && opts.host !== "localhost" && opts.host !== "::1") {
+		console.log("     warning: listening on a non-loopback interface; anyone who can reach this port can use the agent.");
+	}
+	console.log("");
+	if (opts.open) {
+		const command =
+			process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
+		import("node:child_process")
+			.then(({ spawn }) => spawn(command, [url], { stdio: "ignore", detached: true }).unref())
+			.catch(() => {});
+	}
+});
+
+server.on("error", (error) => {
+	if (error.code === "EADDRINUSE") die(`Port ${opts.port} is already in use. Try --port <port>.`);
+	die(errorMessage(error));
+});
+
+let shuttingDown = false;
+async function shutdown(signal) {
+	if (shuttingDown) process.exit(1);
+	shuttingDown = true;
+	console.log(`\n${signal} received, shutting down...`);
+	server.close();
+	for (const record of [...sessions.values()]) closeRecord(record);
+	try {
+		await modelRuntime.settleCredentialWrites?.();
+	} catch {
+		// ignore
+	}
+	process.exit(0);
+}
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));

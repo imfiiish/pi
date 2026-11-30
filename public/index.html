@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>pi web</title>
+		<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%23141720'/%3E%3Ctext x='50' y='72' font-size='64' text-anchor='middle' fill='%23f0a35e' font-family='Georgia,serif'%3E%CF%80%3C/text%3E%3C/svg%3E" />
+		<link rel="stylesheet" href="/style.css" />
+	</head>
+	<body>
+		<div class="app">
+			<aside id="sidebar" class="sidebar">
+				<div class="brand">
+					<span class="brand-mark">π</span>
+					<div class="brand-text"><strong>pi</strong> <span>web</span></div>
+					<button id="new-chat" class="icon-btn" title="New session" aria-label="New session">＋</button>
+				</div>
+				<div class="sidebar-label">
+					<span>Sessions</span>
+					<button id="refresh-sessions" class="icon-btn small" title="Refresh session list" aria-label="Refresh session list">↻</button>
+				</div>
+				<nav id="session-list" class="session-list" aria-label="Sessions"></nav>
+				<div class="sidebar-footer">
+					<div id="cwd" class="cwd" title="">workspace</div>
+					<div id="version" class="version"></div>
+				</div>
+			</aside>
+			<div id="scrim" class="scrim"></div>
+
+			<main class="main">
+				<header class="topbar">
+					<button id="toggle-sidebar" class="icon-btn only-mobile" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
+					<div class="title-wrap">
+						<span id="conn" class="conn" title="Connecting…"></span>
+						<h1 id="session-title">New session</h1>
+						<button id="rename" class="icon-btn small" title="Rename session" aria-label="Rename session">✎</button>
+					</div>
+					<div class="topbar-controls">
+						<label class="select-wrap" title="Model">
+							<select id="model-select" aria-label="Model"></select>
+						</label>
+						<label class="select-wrap narrow" title="Thinking level">
+							<select id="thinking-select" aria-label="Thinking level"></select>
+						</label>
+						<button id="btn-compact" class="ghost-btn" title="Compact the conversation context">Compact</button>
+						<button id="btn-export" class="ghost-btn" title="Export this session as HTML">Export</button>
+					</div>
+				</header>
+
+				<section id="messages" class="messages">
+					<div id="banner" class="banner hidden"><span class="spinner"></span><span id="banner-text"></span></div>
+					<div id="empty" class="empty">
+						<div class="empty-logo">π</div>
+						<h2>What should we build?</h2>
+						<p>Pi can read, edit, and run code in <code id="empty-cwd"></code>.</p>
+						<div class="suggestions">
+							<button data-prompt="Explore this repository and tell me what it does.">Explore this repo</button>
+							<button data-prompt="Find and fix the failing tests.">Fix failing tests</button>
+							<button data-prompt="Review the code for bugs and suggest improvements.">Review the code</button>
+						</div>
+					</div>
+					<div id="history" class="history"></div>
+					<div id="live" class="live"></div>
+					<div id="pending" class="pending"></div>
+				</section>
+
+				<footer class="composer-wrap">
+					<div id="attachments" class="attachments"></div>
+					<div id="composer" class="composer">
+						<button id="attach" class="icon-btn" title="Attach images" aria-label="Attach images">＋</button>
+						<input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple hidden />
+						<textarea id="input" rows="1" placeholder="Ask pi to build something…" spellcheck="false"></textarea>
+						<div class="composer-actions">
+							<select id="queue-mode" class="queue-mode hidden" title="How to queue a message while pi is working">
+								<option value="followUp">Follow up</option>
+								<option value="steer">Steer</option>
+							</select>
+							<button id="stop" class="stop-btn hidden" title="Stop (Esc)">■ Stop</button>
+							<button id="send" class="send-btn" title="Send (Enter)">Send</button>
+						</div>
+					</div>
+					<div id="hint" class="hint">Enter to send · Shift+Enter for a newline · paste or drop images to attach</div>
+				</footer>
+
+				<div id="stats" class="stats"></div>
+			</main>
+		</div>
+
+		<div id="toast" class="toast hidden" role="status"></div>
+		<script type="module" src="/app.js"></script>
+	</body>
+</html>
