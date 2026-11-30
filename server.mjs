@@ -76,7 +76,7 @@ function die(message) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-const CWD = path.resolve(opts.cwd);
+let CWD = path.resolve(opts.cwd);
 if (!fs.existsSync(CWD) || !fs.statSync(CWD).isDirectory()) die(`Workspace is not a directory: ${CWD}`);
 
 // ---------------------------------------------------------------------------
@@ -635,6 +635,64 @@ app.post("/api/sessions/:key/tree/navigate", wrap(async (req, res) => {
 	if (result.cancelled) throw new HttpError(409, "Tree navigation was cancelled");
 	broadcast(record, { type: "snapshot", state: serializeState(record) });
 	res.json({ ...serializeState(record), editorText: result.editorText ?? null });
+}));
+
+app.post("/api/workspace", wrap(async (req, res) => {
+	const requested = typeof req.body?.cwd === "string" ? req.body.cwd.trim() : "";
+	if (!requested) throw new HttpError(400, "cwd is required");
+	const expanded =
+		requested === "~" || requested.startsWith("~/")
+			? path.join(os.homedir(), requested.slice(1))
+			: requested;
+	const resolved = path.resolve(CWD, expanded);
+	let stat;
+	try {
+		stat = fs.statSync(resolved);
+	} catch {
+		throw new HttpError(400, `Directory not found: ${resolved}`);
+	}
+	if (!stat.isDirectory()) throw new HttpError(400, `Not a directory: ${resolved}`);
+	try {
+		fs.accessSync(resolved, fs.constants.R_OK | fs.constants.X_OK);
+	} catch {
+		throw new HttpError(400, `Directory is not readable: ${resolved}`);
+	}
+
+	const changed = resolved !== CWD;
+	if (changed) {
+		// Open sessions belong to the previous workspace; their files stay on disk.
+		for (const record of [...sessions.values()]) closeRecord(record);
+		CWD = resolved;
+		console.log(`[pi-web] workspace changed to ${CWD}`);
+	}
+
+	const sessionDir = SessionManager.create(CWD).getSessionDir();
+	res.json({
+		cwd: CWD,
+		sessionDir,
+		changed,
+		sessions: await listStoredSessions(),
+	});
+}));
+
+app.post("/api/sessions/delete", wrap(async (req, res) => {
+	const sessionPath = typeof req.body?.sessionPath === "string" ? req.body.sessionPath : "";
+	if (!sessionPath) throw new HttpError(400, "sessionPath is required");
+	const stored = await listStoredSessions();
+	const match = stored.find((session) => session.path === sessionPath);
+	if (!match) throw new HttpError(404, "Session not found in this workspace");
+
+	const openRecords = [...sessions.values()].filter((record) => record.session.sessionFile === match.path);
+	if (openRecords.some((record) => record.session.isStreaming)) {
+		throw new HttpError(409, "Stop the current run before deleting this session");
+	}
+	for (const record of openRecords) closeRecord(record);
+	try {
+		fs.unlinkSync(match.path);
+	} catch (error) {
+		throw new HttpError(400, errorMessage(error));
+	}
+	res.json({ ok: true, sessions: await listStoredSessions() });
 }));
 
 app.get("/api/sessions/:key/export", wrap(async (req, res) => {

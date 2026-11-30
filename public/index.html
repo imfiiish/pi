@@ -43,7 +43,12 @@
 				</div>
 				<nav id="session-list" class="session-list" aria-label="Sessions"></nav>
 				<div class="sidebar-footer">
-					<div id="cwd" class="cwd" title="">workspace</div>
+					<div class="cwd-row">
+						<div id="cwd" class="cwd" title="">workspace</div>
+						<button id="change-cwd" class="icon-btn small" title="Switch workspace" aria-label="Switch workspace">
+							<svg class="icon"><use href="#i-folder"></use></svg>
+						</button>
+					</div>
 					<div id="version" class="version"></div>
 				</div>
 			</aside>
@@ -141,6 +146,30 @@
 						<span>Summarize the abandoned branch</span>
 					</label>
 					<span id="tree-note" class="modal-note">Click an entry to move the leaf there.</span>
+				</footer>
+			</div>
+		</div>
+
+		<div id="workspace-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-title">
+			<div class="modal-backdrop" data-close-workspace></div>
+			<div class="modal-card workspace-card">
+				<header class="modal-head">
+					<div>
+						<h2 id="workspace-title">Switch workspace</h2>
+						<p class="modal-sub">Open sessions are closed; their files stay on disk.</p>
+					</div>
+					<button id="workspace-close" class="icon-btn" title="Close" aria-label="Close">✕</button>
+				</header>
+				<div class="workspace-body">
+					<input id="workspace-input" class="tree-filter" type="text" spellcheck="false" placeholder="/path/to/project" aria-label="Workspace directory" />
+					<p id="workspace-note" class="modal-note">Relative paths resolve from the current workspace; ~ is expanded.</p>
+				</div>
+				<footer class="modal-foot">
+					<span class="modal-note">Current: <code id="workspace-current"></code></span>
+					<div class="modal-actions">
+						<button id="workspace-cancel" class="ghost-btn">Cancel</button>
+						<button id="workspace-switch" class="ghost-btn primary">Switch</button>
+					</div>
 				</footer>
 			</div>
 		</div>

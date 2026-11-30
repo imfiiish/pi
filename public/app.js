@@ -37,6 +37,14 @@ const ui = {
 	treeNote: $("#tree-note"),
 	treeFilter: $("#tree-filter"),
 	treeCount: $("#tree-count"),
+	changeCwd: $("#change-cwd"),
+	workspaceModal: $("#workspace-modal"),
+	workspaceInput: $("#workspace-input"),
+	workspaceNote: $("#workspace-note"),
+	workspaceCurrent: $("#workspace-current"),
+	workspaceSwitch: $("#workspace-switch"),
+	workspaceCancel: $("#workspace-cancel"),
+	workspaceClose: $("#workspace-close"),
 	rename: $("#rename"),
 	newChat: $("#new-chat"),
 	refreshSessions: $("#refresh-sessions"),
@@ -1472,17 +1480,28 @@ function renderSessions() {
 	}
 	const activePath = state.snapshot?.sessionFile;
 	const nodes = state.sessions.map((session) => {
-		const button = el("button", "session-item");
-		button.type = "button";
-		button.dataset.path = session.path;
-		if (activePath && session.path === activePath) button.classList.add("active");
 		const title = session.name || session.firstMessage || "Untitled session";
-		button.appendChild(el("span", "session-title", title));
+		const item = el("div", "session-item");
+		item.dataset.path = session.path;
+		if (activePath && session.path === activePath) item.classList.add("active");
+
+		const open = el("button", "session-open");
+		open.type = "button";
+		open.dataset.path = session.path;
+		open.title = title;
+		open.appendChild(el("span", "session-title", title));
 		const meta = el("span", "session-meta");
 		meta.appendChild(el("span", "", timeAgo(session.modified)));
 		meta.appendChild(el("span", "", `${session.messageCount} msg`));
-		button.appendChild(meta);
-		return button;
+		open.appendChild(meta);
+
+		const remove = el("button", "session-delete", "✕");
+		remove.type = "button";
+		remove.title = "Delete session";
+		remove.setAttribute("aria-label", `Delete session: ${title}`);
+
+		item.append(open, remove);
+		return item;
 	});
 	ui.sessionList.replaceChildren(...nodes);
 }
@@ -1497,7 +1516,7 @@ async function refreshSessions(sessions) {
 	}
 }
 
-async function openSession({ sessionPath } = {}) {
+async function openSession({ sessionPath } = {}, { quiet = false } = {}) {
 	closeTree();
 	state.sending = false;
 	state.busy = false;
@@ -1514,8 +1533,10 @@ async function openSession({ sessionPath } = {}) {
 		ui.input.focus();
 		if (window.innerWidth <= 860) closeSidebar();
 		await refreshSessions();
+		return true;
 	} catch (error) {
-		toast(error.message);
+		if (!quiet) toast(error.message);
+		return false;
 	}
 }
 
@@ -1568,10 +1589,22 @@ function scheduleReconnect() {
 			connectEvents();
 		} catch {
 			const sessionPath = state.snapshot?.sessionFile;
-			try {
-				await openSession(sessionPath ? { sessionPath } : {});
-			} catch (error) {
-				toast(error.message);
+			const reopened = await openSession(sessionPath ? { sessionPath } : {}, { quiet: true });
+			if (!reopened) {
+				// The session may have been deleted, or the workspace switched in
+				// another tab. Resync against the current workspace and start fresh.
+				try {
+					const bootInfo = await api("/api/bootstrap");
+					state.cwd = bootInfo.cwd;
+					ui.cwd.textContent = bootInfo.cwd;
+					ui.cwd.title = bootInfo.cwd;
+					ui.emptyCwd.textContent = bootInfo.cwd;
+					state.sessions = bootInfo.sessions ?? [];
+					renderSessions();
+					await openSession({});
+				} catch (resyncError) {
+					toast(resyncError.message);
+				}
 			}
 		}
 	}, 1200);
@@ -1907,6 +1940,85 @@ function closeTree() {
 	ui.treeModal.classList.add("hidden");
 }
 
+async function deleteSession(sessionPath) {
+	if (!sessionPath) return;
+	const session = state.sessions.find((entry) => entry.path === sessionPath);
+	const title = session?.name || session?.firstMessage || "this session";
+	const label = title.length > 90 ? `${title.slice(0, 90)}…` : title;
+	if (!window.confirm(`Delete session?\n\n${label}\n\nThe session file will be removed from disk.`)) return;
+	try {
+		if (state.snapshot?.sessionFile === sessionPath) {
+			await openSession({});
+		}
+		const data = await api("/api/sessions/delete", { method: "POST", body: { sessionPath } });
+		state.sessions = data.sessions ?? [];
+		renderSessions();
+		toast("Session deleted");
+	} catch (error) {
+		toast(error.message);
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Workspace
+// ---------------------------------------------------------------------------
+
+function openWorkspace() {
+	ui.workspaceInput.value = state.cwd ?? "";
+	ui.workspaceNote.textContent = "Relative paths resolve from the current workspace; ~ is expanded.";
+	ui.workspaceCurrent.textContent = state.cwd ?? "";
+	ui.workspaceModal.classList.remove("hidden");
+	ui.workspaceInput.focus();
+	ui.workspaceInput.select();
+}
+
+function closeWorkspace() {
+	ui.workspaceModal.classList.add("hidden");
+}
+
+async function switchWorkspace() {
+	const cwd = ui.workspaceInput.value.trim();
+	if (!cwd) {
+		ui.workspaceNote.textContent = "Enter a directory path.";
+		return;
+	}
+	ui.workspaceSwitch.disabled = true;
+	let switched = false;
+	try {
+		closeEvents();
+		const data = await api("/api/workspace", { method: "POST", body: { cwd } });
+		switched = true;
+		closeWorkspace();
+		if (!data.changed) {
+			state.sessions = data.sessions ?? [];
+			renderSessions();
+			toast(`Already in ${data.cwd}`);
+			connectEvents();
+			return;
+		}
+		closeTree();
+		state.cwd = data.cwd;
+		state.sessions = data.sessions ?? [];
+		state.snapshot = null;
+		state.key = null;
+		state.messages = [];
+		state.historyNodes = new WeakMap();
+		state.historyRendered = false;
+		ui.cwd.textContent = data.cwd;
+		ui.cwd.title = data.cwd;
+		ui.emptyCwd.textContent = data.cwd;
+		renderSessions();
+		toast(`Workspace: ${data.cwd}`);
+		await openSession({});
+	} catch (error) {
+		ui.workspaceNote.textContent = error.message;
+		toast(error.message);
+		if (!switched) connectEvents();
+	} finally {
+		ui.workspaceSwitch.disabled = false;
+	}
+}
+
 async function navigateTree(entryId) {
 	if (!state.key || state.navigating) return;
 	state.navigating = true;
@@ -2022,13 +2134,17 @@ function wire() {
 	});
 
 	ui.sessionList.addEventListener("click", (event) => {
-		const button = event.target.closest(".session-item");
-		if (!button) return;
-		if (button.classList.contains("active")) {
+		const item = event.target.closest(".session-item");
+		if (!item) return;
+		if (event.target.closest(".session-delete")) {
+			deleteSession(item.dataset.path);
+			return;
+		}
+		if (item.classList.contains("active")) {
 			if (window.innerWidth <= 860) closeSidebar();
 			return;
 		}
-		openSession({ sessionPath: button.dataset.path });
+		openSession({ sessionPath: item.dataset.path });
 	});
 
 	ui.empty.addEventListener("click", (event) => {
@@ -2043,6 +2159,20 @@ function wire() {
 	ui.messages.addEventListener("scroll", () => {
 		const distance = ui.messages.scrollHeight - ui.messages.scrollTop - ui.messages.clientHeight;
 		state.autoScroll = distance < 120;
+	});
+
+	ui.changeCwd.addEventListener("click", openWorkspace);
+	ui.workspaceClose.addEventListener("click", closeWorkspace);
+	ui.workspaceCancel.addEventListener("click", closeWorkspace);
+	ui.workspaceSwitch.addEventListener("click", switchWorkspace);
+	ui.workspaceModal.addEventListener("click", (event) => {
+		if (event.target.closest("[data-close-workspace]")) closeWorkspace();
+	});
+	ui.workspaceInput.addEventListener("keydown", (event) => {
+		if (event.key === "Enter" && !event.isComposing) {
+			event.preventDefault();
+			switchWorkspace();
+		}
 	});
 
 	$("#toggle-sidebar").addEventListener("click", openSidebar);
@@ -2090,6 +2220,11 @@ function wire() {
 	});
 
 	document.addEventListener("keydown", (event) => {
+		if (event.key === "Escape" && !ui.workspaceModal.classList.contains("hidden")) {
+			event.preventDefault();
+			closeWorkspace();
+			return;
+		}
 		if (event.key === "Escape" && !ui.treeModal.classList.contains("hidden")) {
 			event.preventDefault();
 			closeTree();
