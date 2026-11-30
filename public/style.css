@@ -522,7 +522,7 @@ select:disabled {
 	overflow-y: auto;
 	overflow-x: hidden;
 	overscroll-behavior: contain;
-	padding: 28px 26px 0;
+	padding: 28px 26px 24px;
 }
 
 .history,
@@ -2227,7 +2227,7 @@ details.notice summary::-webkit-details-marker {
 	}
 
 	.messages {
-		padding: 16px 14px 6px;
+		padding: 16px 14px 20px;
 	}
 
 	.composer-wrap {

@@ -473,7 +473,10 @@ function sanitizeHref(value) {
 	return href;
 }
 
+const cjkFriendly = window.markedCjkFriendly ? window.markedCjkFriendly() : null;
+
 marked.use({
+	...(cjkFriendly ? { tokenizer: { emStrong: cjkFriendly.tokenizer.emStrong } } : {}),
 	renderer: {
 		link(token) {
 			const href = sanitizeHref(token.href);
