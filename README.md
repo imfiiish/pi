@@ -76,7 +76,8 @@ piguin -p 8080 --open
 - `server.mjs` 用 SDK 的 `createAgentSession()` 为每个打开的会话创建 `AgentSession`，并订阅 `AgentSessionEvent`。
 - 浏览器通过 `GET /api/sessions/:key/events` 建立 SSE 连接接收事件；`POST /api/sessions/:key/prompt` 发送消息，`/abort`、`/compact`、`/model`、`/thinking` 控制运行。
 - 会话按需加载，10 分钟无人连接后自动从内存释放（磁盘文件保留，可随时从侧边栏重新打开）。
-- 前端是零构建的原生 ES modules，`marked` 渲染 Markdown，`DOMPurify` 清洗 HTML，`express` 直接托管 `node_modules` 里的两个 ESM 文件。
+- 前端是零构建的原生 ES modules，`marked` 渲染 Markdown，`DOMPurify` 清洗 HTML，`highlight.js`（`public/vendor/`）做代码高亮，`express` 直接托管 `node_modules` 里的两个 ESM 文件。
+- 对话区的视觉与交互沿用 pi-RPC 的样式：头像 + 消息体、用户气泡、思考卡片、带图标/状态/折叠的工具卡片、带语言栏和复制按钮的代码块。
 
 主要文件：
 

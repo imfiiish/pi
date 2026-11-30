@@ -78,6 +78,10 @@ const state = {
 	messages: [],
 	streaming: null,
 	liveTools: new Map(),
+	liveFrame: null,
+	historyNodes: new WeakMap(),
+	historyRendered: false,
+	pendingSig: "",
 	busy: false,
 	pending: { steering: [], followUp: [] },
 	banner: null,
@@ -130,6 +134,33 @@ function sameMessage(a, b) {
 	if (!a || !b || a.role !== b.role || a.timestamp !== b.timestamp) return false;
 	if (a.role === "toolResult" && a.toolCallId !== b.toolCallId) return false;
 	return true;
+}
+
+function samePayload(a, b) {
+	try {
+		return JSON.stringify(a) === JSON.stringify(b);
+	} catch {
+		return false;
+	}
+}
+
+// Reuse unchanged message objects when a snapshot arrives so cached DOM nodes and
+// their state (open tool cards, scroll position) survive refreshes.
+function reuseMessages(previous, incoming) {
+	const pool = new Map();
+	for (const message of previous) {
+		const key = `${message.role}:${message.timestamp ?? ""}:${message.toolCallId ?? ""}`;
+		const list = pool.get(key);
+		if (list) list.push(message);
+		else pool.set(key, [message]);
+	}
+	return incoming.map((message) => {
+		const list = pool.get(`${message.role}:${message.timestamp ?? ""}:${message.toolCallId ?? ""}`);
+		if (!list) return message;
+		const index = list.findIndex((candidate) => samePayload(candidate, message));
+		if (index < 0) return message;
+		return list.splice(index, 1)[0];
+	});
 }
 
 function formatDuration(ms) {
@@ -188,40 +219,141 @@ async function api(path, options = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Markdown
+// Icons & markdown
 // ---------------------------------------------------------------------------
+
+const icon = (name, cls = "") => `<svg class="icon${cls ? ` ${cls}` : ""}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+
+const LANG_BY_EXT = {
+	ts: "typescript",
+	tsx: "typescript",
+	mts: "typescript",
+	cts: "typescript",
+	js: "javascript",
+	jsx: "javascript",
+	mjs: "javascript",
+	cjs: "javascript",
+	py: "python",
+	rb: "ruby",
+	rs: "rust",
+	go: "go",
+	java: "java",
+	c: "c",
+	h: "c",
+	cpp: "cpp",
+	hpp: "cpp",
+	cc: "cpp",
+	cs: "csharp",
+	php: "php",
+	sh: "bash",
+	bash: "bash",
+	zsh: "bash",
+	fish: "bash",
+	sql: "sql",
+	html: "html",
+	htm: "html",
+	css: "css",
+	scss: "scss",
+	less: "less",
+	json: "json",
+	yaml: "yaml",
+	yml: "yaml",
+	xml: "xml",
+	toml: "ini",
+	ini: "ini",
+	md: "markdown",
+	mdx: "markdown",
+	swift: "swift",
+	kt: "kotlin",
+	kts: "kotlin",
+};
+
+function languageOfPath(filePath) {
+	const ext = String(filePath ?? "").split(".").pop()?.toLowerCase();
+	return LANG_BY_EXT[ext] ?? "";
+}
+
+function highlightCode(code, lang, auto = false) {
+	const value = String(code ?? "");
+	try {
+		if (lang && window.hljs?.getLanguage(lang)) return window.hljs.highlight(value, { language: lang }).value;
+		if (auto && window.hljs && value.length < 30_000) return window.hljs.highlightAuto(value).value;
+	} catch {
+		/* fall through to plain text */
+	}
+	return escapeHtml(value);
+}
+
+function sanitizeHref(value) {
+	const href = String(value ?? "").trim().replace(/[\x00-\x1f\x7f]/g, "");
+	if (!href) return href;
+	const scheme = href.match(/^([A-Za-z][A-Za-z0-9+.-]*):/);
+	if (scheme && !/^(https?|mailto|tel|ftp)$/i.test(scheme[1])) return null;
+	return href;
+}
+
+marked.use({
+	renderer: {
+		link(token) {
+			const href = sanitizeHref(token.href);
+			if (href === null) return this.parser.parseInline(token.tokens);
+			let out = `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer"`;
+			if (token.title) out += ` title="${escapeHtml(token.title)}"`;
+			out += `>${this.parser.parseInline(token.tokens)}</a>`;
+			return out;
+		},
+		image(token) {
+			const href = sanitizeHref(token.href);
+			if (href === null) return escapeHtml(token.text ?? "");
+			let out = `<img src="${escapeHtml(href)}" alt="${escapeHtml(token.text ?? "")}" loading="lazy"`;
+			if (token.title) out += ` title="${escapeHtml(token.title)}"`;
+			out += ">";
+			return out;
+		},
+		code(token) {
+			const code = token.text ?? "";
+			const lang = String(token.lang ?? "").trim().split(/\s+/)[0].toLowerCase();
+			return (
+				`<div class="codeblock"><div class="codeblock-head">` +
+				`<span class="codeblock-lang">${escapeHtml(lang || "text")}</span>` +
+				`<button type="button" class="copybtn" data-copy-code>Copy</button></div>` +
+				`<pre><code class="hljs">${highlightCode(code, lang, true)}</code></pre></div>`
+			);
+		},
+		codespan(token) {
+			return `<code>${escapeHtml(token.text ?? "")}</code>`;
+		},
+	},
+});
 
 function markdownHtml(text) {
 	const html = marked.parse(String(text ?? ""));
 	return DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
 }
 
-function enhanceCode(root) {
-	for (const pre of root.querySelectorAll("pre")) {
-		if (pre.parentElement?.classList.contains("code-block")) continue;
-		const wrapper = el("div", "code-block");
-		pre.replaceWith(wrapper);
-		wrapper.appendChild(pre);
-		const button = el("button", "copy-btn", "Copy");
-		button.type = "button";
-		wrapper.appendChild(button);
-	}
-}
-
-function markdownBlock(text) {
-	const div = el("div", "md");
+function markdownBlock(text, extra = "") {
+	const div = el("div", extra ? `markdown ${extra}` : "markdown");
 	div.innerHTML = markdownHtml(text);
-	enhanceCode(div);
 	return div;
 }
 
-function thinkingBlock(text, redacted) {
-	const details = el("details", "thinking");
-	const summary = el("summary");
-	summary.append(el("span", "thinking-label", redacted ? "Thinking (redacted)" : "Thinking"));
-	details.appendChild(summary);
-	if (text) details.appendChild(el("div", "thinking-body", text));
-	return details;
+function thinkingHtml(part) {
+	const text = part.thinking ?? "";
+	const redacted = part.redacted;
+	return (
+		`<summary>${icon("brain")}<span class="think-label">Thinking</span>` +
+		`<span class="think-meta">${redacted ? "redacted" : `${text.length} chars`}</span></summary>` +
+		`<div class="thinking-body markdown">${redacted ? "Thinking content is redacted." : markdownHtml(text)}</div>`
+	);
+}
+
+function updateThinkingNode(details, part) {
+	const text = part.thinking ?? "";
+	const key = `${part.redacted ? 1 : 0}:${text}`;
+	if (details.__key === key) return;
+	details.__key = key;
+	// Keep the `open` state on <details> so streaming updates don't collapse it.
+	details.innerHTML = thinkingHtml(part);
 }
 
 // ---------------------------------------------------------------------------
@@ -243,291 +375,558 @@ function partialResultText(result) {
 	if (typeof result === "string") return result;
 	if (Array.isArray(result?.content)) return textOf(result.content);
 	if (typeof result.text === "string") return result.text;
+	if (typeof result.output === "string") return result.output;
 	return "";
 }
 
-function toolLabel(name, args = {}) {
+function filePathOf(args) {
+	if (!args || typeof args !== "object") return "";
+	return args.file_path || args.path || args.filePath || "";
+}
+
+function safeJson(value) {
+	try {
+		return JSON.stringify(value);
+	} catch {
+		return String(value);
+	}
+}
+
+function toolSummary(name, args = {}) {
 	const first = (...keys) => keys.map((key) => args?.[key]).find((value) => typeof value === "string" && value);
 	switch (name) {
 		case "bash":
 		case "powershell":
 			return first("command") ?? "";
 		case "read": {
-			const path = first("path", "file_path") ?? "";
+			const filePath = filePathOf(args);
 			const offset = Number(args.offset) || 0;
 			const limit = Number(args.limit) || 0;
-			if (!offset && !limit) return path;
+			if (!offset && !limit) return filePath;
 			const start = offset || 1;
-			return `${path}  ·  ${start}${limit ? `–${start + limit - 1}` : ""}`;
+			return `${filePath}  ·  ${start}${limit ? `–${start + limit - 1}` : ""}`;
 		}
 		case "write":
 		case "edit":
-			return first("path", "file_path") ?? "";
+			return filePathOf(args);
 		case "grep":
-			return [args.pattern, args.path].filter(Boolean).join("  in  ");
 		case "find":
 			return [args.pattern, args.path].filter(Boolean).join("  in  ");
 		case "ls":
 			return first("path") ?? "";
 		default: {
-			if (args && Object.keys(args).length > 0) return compactJson(args, 110);
-			return "";
+			if (!args || Object.keys(args).length === 0) return "";
+			const json = safeJson(args);
+			return json.length > 110 ? `${json.slice(0, 110)}…` : json;
 		}
 	}
 }
 
-function compactJson(value, max = 200) {
-	let json;
-	try {
-		json = JSON.stringify(value);
-	} catch {
-		json = String(value);
+function toolIconName(name) {
+	switch (name) {
+		case "bash":
+		case "powershell":
+			return "terminal";
+		case "read":
+			return "file";
+		case "write":
+		case "edit":
+			return "pencil";
+		case "grep":
+		case "find":
+			return "search";
+		case "ls":
+			return "folder";
+		default:
+			return "wrench";
 	}
-	return json.length > max ? `${json.slice(0, max)}…` : json;
 }
 
-function countDiff(diff) {
-	let added = 0;
-	let removed = 0;
-	for (const line of String(diff).split("\n")) {
-		if (line.startsWith("+") && !line.startsWith("+++")) added++;
-		else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+function toolStatusHtml({ running, hasResult, isError, durationMs, output }) {
+	if (running) return `<span class="spinner"></span><span>running</span>`;
+	const lines = output ? String(output).replace(/\n$/, "").split("\n").length : 0;
+	const lineInfo = lines ? `<span>${lines} lines</span>` : "";
+	const dur = durationMs ? `<span>${formatDuration(durationMs)}</span>` : "";
+	if (hasResult) {
+		return isError
+			? `${icon("x")}<span>failed</span>${lineInfo}${dur}`
+			: `${icon("check")}<span>done</span>${lineInfo}${dur}`;
 	}
-	return { added, removed };
+	return `${icon("clock")}<span>waiting</span>`;
+}
+
+function outputBlock(text, lang, maxLines = 14) {
+	if (!text) return "";
+	let raw = String(text).replace(/\t/g, "    ");
+	const MAX = 200_000;
+	let clipped = false;
+	if (raw.length > MAX) {
+		raw = raw.slice(0, MAX);
+		clipped = true;
+	}
+	const lines = raw.split("\n");
+	const truncated = lines.length > maxLines;
+	const preview = truncated ? lines.slice(0, maxLines).join("\n") : raw;
+	let html = `<div class="tool-output${truncated ? " expandable" : ""}">`;
+	html += `<pre><code class="hljs">${highlightCode(preview, lang, !lang)}</code></pre>`;
+	if (truncated) {
+		if (raw.length <= 60_000) {
+			html +=
+				`<button class="linkbtn" type="button" data-expand-output>Show all ${lines.length} lines</button>` +
+				`<div class="tool-output-full" hidden><pre><code class="hljs">${highlightCode(raw, lang, !lang)}</code></pre></div>`;
+		} else {
+			html += `<div class="tool-args">${lines.length} lines — showing the first ${maxLines}.</div>`;
+		}
+	}
+	if (clipped) html += `<div class="tool-args">Output clipped to ${MAX} characters.</div>`;
+	return `${html}</div>`;
 }
 
 function diffBlock(diff) {
-	const lines = String(diff).split("\n");
-	const limit = 600;
-	const shown = lines.slice(0, limit);
-	const pre = el("pre", "tool-output diff");
-	pre.innerHTML = shown
+	const lines = String(diff).replace(/\t/g, "    ").split("\n");
+	const limited = lines.slice(0, 800);
+	const body = limited
 		.map((line) => {
 			let cls = "diff-ctx";
-			if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) cls = "diff-meta";
-			else if (line.startsWith("+")) cls = "diff-add";
-			else if (line.startsWith("-")) cls = "diff-del";
-			return `<span class="${cls}">${escapeHtml(line)}</span>`;
+			if (line.startsWith("+") && !line.startsWith("+++")) cls = "diff-add";
+			else if (line.startsWith("-") && !line.startsWith("---")) cls = "diff-del";
+			return `<div class="diff-line ${cls}">${escapeHtml(line)}</div>`;
 		})
-		.join("\n");
-	if (lines.length > limit) pre.appendChild(el("div", "more-note", `… ${lines.length - limit} more diff lines`));
-	return pre;
+		.join("");
+	const extra =
+		lines.length > limited.length ? `<div class="tool-args">… ${lines.length - limited.length} more lines</div>` : "";
+	return `<div class="tool-diff">${body}${extra}</div>`;
 }
 
-function outputBlock(text, { muted = false } = {}) {
-	const limit = 40_000;
-	const value = String(text ?? "");
-	const pre = el("pre", `tool-output${muted ? " muted" : ""}`, value.length > limit ? `${value.slice(0, limit)}\n… [truncated]` : value);
-	return pre;
+function imagesBlock(images) {
+	return (
+		`<div class="tool-images">` +
+		images
+			.map(
+				(image) =>
+					`<img class="tool-image" src="data:${escapeHtml(image.mimeType || "image/png")};base64,${escapeHtml(
+						image.data || "",
+					)}" alt="Tool image" loading="lazy">`,
+			)
+			.join("") +
+		`</div>`
+	);
 }
 
-function toolArgsBlock(name, args) {
-	if (!args || Object.keys(args).length === 0) return null;
-	if (name === "bash" || name === "powershell" || name === "read" || name === "ls") return null;
-	if (name === "edit" && Array.isArray(args.edits)) {
-		const wrap = el("div", "tool-args");
-		args.edits.forEach((edit, index) => {
-			if (args.edits.length > 1) wrap.appendChild(el("div", "tool-args-label", `Edit ${index + 1}`));
-			if (typeof edit?.oldText === "string") {
-				const old = el("pre", "tool-output diff");
-				old.innerHTML = edit.oldText
-					.split("\n")
-					.map((line) => `<span class="diff-del">${escapeHtml(line)}</span>`)
-					.join("\n");
-				wrap.appendChild(old);
+function argsBlock(args) {
+	return `<div class="tool-args">${escapeHtml(JSON.stringify(args ?? {}, null, 2))}</div>`;
+}
+
+function toolBodyHtml({ name, args, result, partial, running, isError }) {
+	const output = resultText(result) || partial || "";
+	let html = "";
+
+	switch (name) {
+		case "bash":
+		case "powershell": {
+			html += `<div class="tool-command-line"><span class="prompt-char">$</span> ${escapeHtml(args.command ?? "")}</div>`;
+			if (output) html += outputBlock(output, "bash", 16);
+			else if (running) html += `<div class="tool-args">Running…</div>`;
+			break;
+		}
+		case "read": {
+			const filePath = filePathOf(args);
+			const lang = languageOfPath(filePath);
+			if (output) html += outputBlock(output, lang, 18);
+			else if (running) html += `<div class="tool-args">Reading…</div>`;
+			else html += argsBlock(args);
+			break;
+		}
+		case "write": {
+			const filePath = filePathOf(args);
+			const content = typeof args.content === "string" ? args.content : "";
+			if (content) html += outputBlock(content, languageOfPath(filePath), 14);
+			else html += argsBlock(args);
+			if (output) html += outputBlock(output, "", 8);
+			break;
+		}
+		case "edit": {
+			const diff = result?.details?.diff;
+			const synth = [];
+			if (Array.isArray(args.edits) && args.edits.length > 0) {
+				for (const edit of args.edits) {
+					if (typeof edit?.oldText === "string") for (const line of edit.oldText.split("\n")) synth.push(`-${line}`);
+					if (typeof edit?.newText === "string") for (const line of edit.newText.split("\n")) synth.push(`+${line}`);
+				}
+			} else {
+				if (typeof args.oldText === "string") for (const line of args.oldText.split("\n")) synth.push(`-${line}`);
+				if (typeof args.newText === "string") for (const line of args.newText.split("\n")) synth.push(`+${line}`);
 			}
-			if (typeof edit?.newText === "string") {
-				const next = el("pre", "tool-output diff");
-				next.innerHTML = edit.newText
-					.split("\n")
-					.map((line) => `<span class="diff-add">${escapeHtml(line)}</span>`)
-					.join("\n");
-				wrap.appendChild(next);
-			}
-		});
-		return wrap;
+			if (typeof diff === "string" && diff) html += diffBlock(diff);
+			else if (synth.length > 0) html += diffBlock(synth.join("\n"));
+			if (output && !diff) html += outputBlock(output, "", 8);
+			if (!diff && !output && running) html += `<div class="tool-args">Applying changes…</div>`;
+			if (!diff && !output && !running && synth.length === 0) html += argsBlock(args);
+			break;
+		}
+		case "grep":
+		case "find":
+		case "ls": {
+			if (output) html += outputBlock(output, "", 16);
+			else if (running) html += `<div class="tool-args">Searching…</div>`;
+			else html += argsBlock(args);
+			break;
+		}
+		default: {
+			if (output) html += outputBlock(output, "", 14);
+			if (running && !output) html += `<div class="tool-args">Running…</div>`;
+			if (!output || running) html += argsBlock(args);
+			break;
+		}
 	}
-	if (name === "write" && typeof args.content === "string") {
-		const wrap = el("div", "tool-args");
-		wrap.appendChild(el("div", "tool-args-label", "Content"));
-		wrap.appendChild(outputBlock(args.content, { muted: true }));
-		return wrap;
+
+	const images = resultImages(result);
+	if (images.length > 0) html += imagesBlock(images);
+	if (result?.nestedCalls?.calls?.length) {
+		const nested = result.nestedCalls;
+		html +=
+			`<div class="tool-nested"><div>Nested calls ${nested.calls.length}${nested.complete ? "" : " (incomplete)"}</div>` +
+			nested.calls
+				.map(
+					(call) =>
+						`<div class="nested-call"><span>${escapeHtml(call.name)}</span>` +
+						`<span>${escapeHtml(call.durationMs !== undefined ? formatDuration(call.durationMs) : "")}</span></div>`,
+				)
+				.join("") +
+			`</div>`;
 	}
-	const wrap = el("div", "tool-args");
-	wrap.appendChild(el("div", "tool-args-label", "Arguments"));
-	wrap.appendChild(outputBlock(JSON.stringify(args, null, 2), { muted: true }));
-	return wrap;
+	if (isError && !output.trim()) html += `<div class="tool-args">The tool returned an error.</div>`;
+	return html || `<div class="tool-args">No output</div>`;
 }
 
 function toolCard(call, result, live) {
-	const name = call?.name ?? live?.toolName ?? "tool";
-	const args = call?.arguments ?? live?.args ?? {};
-	const status = live?.status ?? (result ? (result.isError ? "error" : "ok") : "pending");
-	const duration = live?.durationMs ?? result?.durationMs;
-	const liveOutput = live?.output ?? "";
-	const diff = result?.details?.diff;
-	const text = resultText(result);
-	const label = toolLabel(name, args);
-
 	const details = el("details", "tool");
-	details.dataset.status = status;
-	if (status === "error" || status === "running") details.open = true;
-
-	const summary = el("summary", "tool-head");
-	summary.appendChild(el("span", "tool-dot"));
-	summary.appendChild(el("span", "tool-name", name));
-	if (label) summary.appendChild(el("span", "tool-label", label));
-
-	const meta = el("span", "tool-meta");
-	if (diff) {
-		const { added, removed } = countDiff(diff);
-		meta.appendChild(el("span", "diff-stat add", `+${added}`));
-		meta.appendChild(el("span", "diff-stat del", `−${removed}`));
-	}
-	if (status === "running") meta.appendChild(el("span", "tool-running", "running…"));
-	else if (duration !== undefined) meta.appendChild(el("span", "", formatDuration(duration)));
-	else if (status === "error") meta.appendChild(el("span", "tool-error-label", "error"));
-	summary.appendChild(meta);
-	details.appendChild(summary);
-
-	const body = el("div", "tool-body");
-	const argsBlock = toolArgsBlock(name, args);
-	if (argsBlock) body.appendChild(argsBlock);
-
-	if (diff) body.appendChild(diffBlock(diff));
-	if (text && !diff) body.appendChild(outputBlock(text));
-	else if (text && diff) body.appendChild(outputBlock(text, { muted: true }));
-	if (!result && liveOutput) body.appendChild(outputBlock(liveOutput));
-
-	for (const image of resultImages(result)) {
-		const img = el("img", "tool-image");
-		img.src = `data:${image.mimeType};base64,${image.data}`;
-		body.appendChild(img);
-	}
-
-	if (body.childElementCount === 0) {
-		body.appendChild(el("div", "more-note", status === "pending" ? "Waiting for result…" : "No output"));
-	}
-	details.appendChild(body);
+	updateToolCard(details, call, result, live, { initial: true });
 	return details;
 }
 
-function bashExecutionCard(message) {
-	const details = el("details", "tool bash");
-	const status = message.cancelled ? "error" : message.exitCode === 0 || message.exitCode === undefined ? "ok" : "error";
+// Patches an existing card in place so streaming tool output does not flicker or
+// collapse the card the user opened.
+function updateToolCard(details, call, result, live, { initial = false } = {}) {
+	const name = call?.name ?? live?.toolName ?? "tool";
+	const args = (call?.arguments && typeof call.arguments === "object" ? call.arguments : live?.args) ?? {};
+	const running = live?.status === "running";
+	const isError = Boolean(result?.isError) || live?.status === "error";
+	const status = running ? "running" : isError ? "error" : result ? "success" : "pending";
+	const durationMs = live?.durationMs ?? result?.durationMs;
+	const partial = live?.output ?? "";
+	const output = resultText(result) || partial;
+	const summary = toolSummary(name, args);
+	const sig = [
+		status,
+		name,
+		summary,
+		durationMs ?? "",
+		output.length,
+		output.slice(-48),
+		result?.details?.diff ? result.details.diff.length : "",
+		result ? result.timestamp ?? 1 : 0,
+	].join("|");
+	if (!initial && details.__sig === sig) return;
+
+	const previous = details.dataset.status;
+	details.__sig = sig;
+	details.className = `tool ${status}`;
 	details.dataset.status = status;
-	details.open = status === "error";
+	if (call?.id || result?.toolCallId) details.dataset.toolcallid = call?.id ?? result?.toolCallId;
+	if (initial) {
+		if (status === "running" || status === "error") details.open = true;
+	} else if ((status === "running" && previous !== "running") || (status === "error" && previous !== "error")) {
+		details.open = true;
+	}
 
-	const summary = el("summary", "tool-head");
-	summary.appendChild(el("span", "tool-dot"));
-	summary.appendChild(el("span", "tool-name", "bash"));
-	summary.appendChild(el("span", "tool-label", message.command ?? ""));
-	const meta = el("span", "tool-meta");
-	meta.appendChild(el("span", "", message.cancelled ? "cancelled" : `exit ${message.exitCode ?? "?"}`));
-	summary.appendChild(meta);
-	details.appendChild(summary);
+	let head = details.querySelector(":scope > .tool-head");
+	if (!head) {
+		head = el("summary", "tool-head");
+		details.prepend(head);
+	}
+	head.innerHTML =
+		icon(toolIconName(name)) +
+		`<span class="tool-name">${escapeHtml(name)}</span>` +
+		`<span class="tool-summary" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>` +
+		`<span class="tool-status">${toolStatusHtml({ running, hasResult: Boolean(result), isError, durationMs, output })}</span>` +
+		icon("chevron", "tool-chevron");
 
-	const body = el("div", "tool-body");
-	body.appendChild(outputBlock(message.output || "(no output)"));
-	if (message.truncated) body.appendChild(el("div", "more-note", `Output truncated${message.fullOutputPath ? ` — full output: ${message.fullOutputPath}` : ""}`));
-	details.appendChild(body);
-	return details;
+	let body = details.querySelector(":scope > .tool-body");
+	if (!body) {
+		body = el("div", "tool-body");
+		details.appendChild(body);
+	}
+	body.innerHTML = toolBodyHtml({ name, args, result, partial, running, isError });
+}
+
+function bashExecutionCard(message) {
+	const wrap = el("div", "msg assistant");
+	const avatar = el("div", "avatar", "π");
+	const body = el("div", "msg-body");
+	const exit =
+		message.exitCode === undefined || message.exitCode === null ? "" : ` · exit ${message.exitCode}`;
+	const meta = [
+		message.cancelled ? "cancelled" : "",
+		message.truncated ? "output truncated" : "",
+		exit,
+		message.timestamp ? formatTime(message.timestamp) : "",
+	]
+		.filter(Boolean)
+		.join(" · ");
+	const card = el("div", "bash-exec");
+	card.innerHTML =
+		`<div class="bash-exec-head">${icon("terminal")}<span>$ ${escapeHtml(message.command ?? "")}</span></div>` +
+		`<div class="bash-exec-body">${escapeHtml(message.output ?? "")}</div>` +
+		`<div class="bash-exec-meta">${escapeHtml(meta)}</div>`;
+	body.appendChild(card);
+	wrap.append(avatar, body);
+	return wrap;
+}
+
+function toolResultMessage(message) {
+	const wrap = el("div", "msg assistant");
+	const avatar = el("div", "avatar", "π");
+	const body = el("div", "msg-body");
+	const head = el("div", "msg-head");
+	head.innerHTML =
+		`<span class="msg-role">Tool result</span>` +
+		`<span class="msg-model">${escapeHtml(message.toolName || "tool")}</span>` +
+		(message.timestamp ? `<span class="msg-time">${formatTime(message.timestamp)}</span>` : "");
+	const card = toolCard(
+		{ name: message.toolName, arguments: {}, id: message.toolCallId },
+		message,
+		state.liveTools.get(message.toolCallId),
+	);
+	card.open = true;
+	body.append(head, card);
+	wrap.append(avatar, body);
+	return wrap;
 }
 
 // ---------------------------------------------------------------------------
 // Message rendering
 // ---------------------------------------------------------------------------
 
+function copyButtonHtml() {
+	return `<div class="msg-tools"><button class="icon-btn" type="button" data-copy-message title="Copy message">${icon("copy")}</button></div>`;
+}
+
 function userMessage(message) {
 	const wrap = el("div", `msg user${message.optimistic ? " optimistic" : ""}`);
+	const avatar = el("div", "avatar", "You");
+	const body = el("div", "msg-body");
 	const head = el("div", "msg-head");
-	head.appendChild(el("span", "msg-role", "You"));
-	if (message.timestamp) head.appendChild(el("span", "msg-time", formatTime(message.timestamp)));
-	wrap.appendChild(head);
+	head.innerHTML =
+		`<span class="msg-role">You</span>` +
+		(message.timestamp ? `<span class="msg-time">${formatTime(message.timestamp)}</span>` : "") +
+		copyButtonHtml();
+	body.appendChild(head);
 
-	const bubble = el("div", "bubble");
 	const text = textOf(message.content);
-	if (text) bubble.appendChild(markdownBlock(text));
-	for (const image of imagesOf(message.content)) {
-		const img = el("img", "msg-image");
-		img.src = `data:${image.mimeType};base64,${image.data}`;
-		bubble.appendChild(img);
+	if (text) body.appendChild(markdownBlock(text, "user-bubble"));
+
+	const images = imagesOf(message.content);
+	if (images.length > 0) {
+		const row = el("div", "user-images");
+		for (const image of images) {
+			const img = el("img", "user-image");
+			img.src = `data:${image.mimeType};base64,${image.data}`;
+			img.alt = "Attached image";
+			img.loading = "lazy";
+			row.appendChild(img);
+		}
+		body.appendChild(row);
 	}
-	if (!text && imagesOf(message.content).length === 0) bubble.appendChild(el("div", "more-note", "(empty message)"));
-	wrap.appendChild(bubble);
+	if (!text && images.length === 0) body.appendChild(el("div", "tool-args", "(empty message)"));
+
+	wrap.append(avatar, body);
 	return wrap;
 }
 
-function assistantMessage(message, toolResults, { streaming = false } = {}) {
-	const wrap = el("div", `msg assistant${streaming ? " streaming" : ""}`);
+function assistantShell() {
+	const wrap = el("div", "msg assistant");
+	const avatar = el("div", "avatar", "π");
+	const body = el("div", "msg-body");
 	const head = el("div", "msg-head");
-	const avatar = el("span", "avatar", "π");
-	head.appendChild(avatar);
-	const modelName = message.responseModel || message.model;
-	if (modelName) head.appendChild(el("span", "msg-role", modelName));
-	if (message.timestamp) head.appendChild(el("span", "msg-time", formatTime(message.timestamp)));
-	wrap.appendChild(head);
+	const content = el("div", "msg-content");
+	body.append(head, content);
+	wrap.append(avatar, body);
+	return { node: wrap, head, content, headSig: "", blocks: [], typing: null, errorNode: null, noticeNode: null };
+}
 
-	const content = el("div", "content");
-	let hasVisible = false;
+function updateAssistantHead(frame, message) {
+	const modelName = message.responseModel || message.model || "";
+	const sig = `${modelName}|${message.timestamp ?? ""}`;
+	if (frame.headSig === sig) return;
+	frame.headSig = sig;
+	frame.head.innerHTML =
+		`<span class="msg-role">pi</span>` +
+		(modelName ? `<span class="msg-model">${escapeHtml(modelName)}</span>` : "") +
+		(message.timestamp ? `<span class="msg-time">${formatTime(message.timestamp)}</span>` : "") +
+		copyButtonHtml();
+}
+
+function visibleBlocks(message) {
+	const blocks = [];
 	for (const block of message.content ?? []) {
 		if (!block) continue;
 		if (block.type === "thinking") {
-			if (block.thinking || block.redacted) {
-				content.appendChild(thinkingBlock(block.thinking ?? "", block.redacted));
-				hasVisible = true;
-			}
+			if (block.thinking || block.redacted) blocks.push(block);
 		} else if (block.type === "text") {
-			if (block.text?.trim()) {
-				content.appendChild(markdownBlock(block.text));
-				hasVisible = true;
-			}
+			if (block.text?.trim()) blocks.push(block);
 		} else if (block.type === "toolCall") {
-			content.appendChild(toolCard(block, toolResults.get(block.id), state.liveTools.get(block.id)));
-			hasVisible = true;
+			blocks.push(block);
+		} else if (block.type === "image" && block.data) {
+			blocks.push(block);
 		}
 	}
-
-	if (!hasVisible && streaming) {
-		content.appendChild(el("div", "typing", "…"));
-	}
-	if (message.errorMessage) {
-		if (message.stopReason === "aborted") {
-			content.appendChild(el("div", "more-note", "Aborted"));
-		} else {
-			const box = el("div", "error-box");
-			box.appendChild(el("strong", "", "Error"));
-			box.appendChild(el("div", "", message.errorMessage));
-			content.appendChild(box);
-		}
-	}
-	wrap.appendChild(content);
-	return wrap;
+	return blocks;
 }
 
-function toolResultMessage(message) {
-	const call = { name: message.toolName, arguments: {}, id: message.toolCallId };
-	return toolCard(call, message, state.liveTools.get(message.toolCallId));
+function createBlockNode(block) {
+	if (block.type === "text") return markdownBlock("", "assistant-text");
+	if (block.type === "thinking") {
+		const details = el("details", "thinking");
+		updateThinkingNode(details, block);
+		return details;
+	}
+	if (block.type === "toolCall") return toolCard(block, undefined, undefined);
+	if (block.type === "image") return el("div", "tool-images");
+	return el("div");
+}
+
+function updateBlockNode(node, block, toolResults) {
+	switch (block.type) {
+		case "text": {
+			if (node.__text === block.text) return;
+			node.__text = block.text;
+			node.innerHTML = markdownHtml(block.text);
+			return;
+		}
+		case "thinking":
+			updateThinkingNode(node, block);
+			return;
+		case "toolCall":
+			updateToolCard(node, block, toolResults.get(block.id), state.liveTools.get(block.id));
+			return;
+		case "image": {
+			const key = `${block.mimeType ?? ""}:${block.data?.length ?? 0}`;
+			if (node.__key === key) return;
+			node.__key = key;
+			node.innerHTML = imagesBlock([block]);
+			return;
+		}
+		default:
+			return;
+	}
+}
+
+function syncAssistantContent(frame, message, toolResults, streaming) {
+	const blocks = visibleBlocks(message);
+	const content = frame.content;
+
+	while (frame.blocks.length > blocks.length) {
+		const node = frame.blocks.pop();
+		node.remove();
+	}
+	for (let index = 0; index < blocks.length; index++) {
+		const block = blocks[index];
+		let node = frame.blocks[index];
+		if (!node || node.__blockType !== block.type) {
+			if (node) node.remove();
+			node = createBlockNode(block);
+			node.__blockType = block.type;
+			frame.blocks[index] = node;
+			content.insertBefore(node, content.children[index] ?? null);
+		}
+		updateBlockNode(node, block, toolResults);
+	}
+
+	if (blocks.length === 0 && streaming) {
+		if (!frame.typing) {
+			frame.typing = el("div", "typing");
+			frame.typing.innerHTML = `<span class="spinner"></span><span>Waiting for pi…</span>`;
+		}
+		if (frame.typing.parentElement !== content) content.appendChild(frame.typing);
+	} else if (frame.typing) {
+		frame.typing.remove();
+		frame.typing = null;
+	}
+
+	const errorText = message.errorMessage ?? "";
+	if (errorText) {
+		if (!frame.errorNode) frame.errorNode = el("div", "error-box");
+		if (frame.errorNode.textContent !== errorText) frame.errorNode.textContent = errorText;
+		if (frame.errorNode.parentElement !== content) content.appendChild(frame.errorNode);
+	} else if (frame.errorNode) {
+		frame.errorNode.remove();
+		frame.errorNode = null;
+	}
+
+	const noticeText =
+		message.stopReason === "aborted"
+			? "Generation stopped."
+			: message.stopReason === "length"
+				? "Reached the output length limit."
+				: "";
+	if (noticeText) {
+		if (!frame.noticeNode) frame.noticeNode = el("div", "notice");
+		if (frame.noticeNode.textContent !== noticeText) frame.noticeNode.textContent = noticeText;
+		if (frame.noticeNode.parentElement !== content) content.appendChild(frame.noticeNode);
+	} else if (frame.noticeNode) {
+		frame.noticeNode.remove();
+		frame.noticeNode = null;
+	}
+}
+
+function assistantMessage(message, toolResults, { streaming = false } = {}) {
+	const frame = assistantShell();
+	frame.node.classList.toggle("streaming", streaming);
+	updateAssistantHead(frame, message);
+	syncAssistantContent(frame, message, toolResults, streaming);
+	return frame.node;
 }
 
 function customMessage(message) {
-	const wrap = el("div", "msg note");
-	const head = el("div", "msg-head");
-	head.appendChild(el("span", "msg-role", message.customType || "custom"));
-	if (message.timestamp) head.appendChild(el("span", "msg-time", formatTime(message.timestamp)));
-	wrap.appendChild(head);
+	const wrap = el("div", "msg assistant");
+	const avatar = el("div", "avatar", "π");
+	const body = el("div", "msg-body");
 	const text = textOf(message.content);
-	wrap.appendChild(text ? markdownBlock(text) : el("div", "more-note", "(no content)"));
+	const notice = el("div", "notice");
+	notice.innerHTML =
+		`<div class="notice-head">${icon("message")}<span>${escapeHtml(message.customType || "custom message")}</span></div>` +
+		`<div class="notice-body markdown">${markdownHtml(text)}</div>`;
+	body.appendChild(notice);
+	wrap.append(avatar, body);
 	return wrap;
 }
 
 function summaryMessage(message, label) {
-	const wrap = el("div", "msg summary");
-	const details = el("details");
-	details.appendChild(el("summary", "", label));
+	const wrap = el("div", "msg assistant");
+	const avatar = el("div", "avatar", "π");
+	const body = el("div", "msg-body");
 	const text = textOf(message.content) || message.summary || "";
-	if (text) details.appendChild(markdownBlock(text));
-	wrap.appendChild(details);
+	const details = el("details", "notice");
+	const extra =
+		label.toLowerCase().includes("compaction") && message.tokensBefore
+			? ` · ${formatCount(message.tokensBefore)} tokens before`
+			: "";
+	details.innerHTML =
+		`<summary class="notice-head">${icon("brain")}<span>${escapeHtml(label)}${escapeHtml(extra)}</span></summary>` +
+		`<div class="notice-body markdown">${markdownHtml(text)}</div>`;
+	body.appendChild(details);
+	wrap.append(avatar, body);
+	return wrap;
+}
+
+function systemMessage(message) {
+	const wrap = el("div", "msg assistant");
+	const avatar = el("div", "avatar", "π");
+	const body = el("div", "msg-body");
+	const text = textOf(message.content);
+	body.appendChild(el("div", "system-msg", text || "(empty)"));
+	wrap.append(avatar, body);
 	return wrap;
 }
 
@@ -547,16 +946,8 @@ function renderMessage(message, toolResults) {
 			return summaryMessage(message, "Branch summary");
 		case "compactionSummary":
 			return summaryMessage(message, "Compaction summary");
-		default: {
-			const wrap = el("div", "msg note");
-			const head = el("div", "msg-head");
-			head.appendChild(el("span", "msg-role", message.role || "message"));
-			if (message.timestamp) head.appendChild(el("span", "msg-time", formatTime(message.timestamp)));
-			wrap.appendChild(head);
-			const text = textOf(message.content);
-			if (text) wrap.appendChild(markdownBlock(text));
-			return wrap;
-		}
+		default:
+			return systemMessage(message);
 	}
 }
 
@@ -593,10 +984,45 @@ function renderHistory() {
 	const renderable = messages.filter(
 		(message) => !(message.role === "toolResult" && renderedCalls.has(message.toolCallId)),
 	);
-	const hadFocus = ui.history.contains(document.activeElement);
-	ui.history.replaceChildren(...renderable.map((message) => renderMessage(message, toolResults)));
+	const animate = !state.historyRendered;
+	state.historyRendered = true;
+	const nodes = renderable.map((message) => {
+		const sig = historySignature(message, toolResults);
+		const cached = state.historyNodes.get(message);
+		if (cached && cached.sig === sig) return cached.node;
+		const node = renderMessage(message, toolResults);
+		if (animate) markAppear(node);
+		state.historyNodes.set(message, { sig, node });
+		return node;
+	});
+	const current = [...ui.history.children];
+	const same = current.length === nodes.length && current.every((node, index) => node === nodes[index]);
+	if (!same) {
+		const hadFocus = ui.history.contains(document.activeElement);
+		ui.history.replaceChildren(...nodes);
+		if (hadFocus) ui.messages.focus({ preventScroll: true });
+	}
 	ui.empty.classList.toggle("hidden", messages.length > 0 || Boolean(state.streaming));
-	if (hadFocus) ui.messages.focus({ preventScroll: true });
+}
+
+// The assistant message object stays the same when its tool results arrive, so
+// include those results in the cache signature.
+function historySignature(message, toolResults) {
+	if (message.role !== "assistant") return "";
+	let sig = "";
+	for (const block of message.content ?? []) {
+		if (block?.type !== "toolCall") continue;
+		const result = toolResults.get(block.id);
+		sig += result
+			? `${block.id}:${result.isError ? "e" : "o"}:${resultText(result).length}:${result.details?.diff ? "d" : ""}:${resultImages(result).length};`
+			: `${block.id}:-;`;
+	}
+	return sig;
+}
+
+function markAppear(node) {
+	node.classList.add("appear");
+	node.addEventListener("animationend", () => node.classList.remove("appear"), { once: true });
 }
 
 function renderLive() {
@@ -604,15 +1030,32 @@ function renderLive() {
 		state.streaming = null;
 	}
 	if (!state.streaming) {
-		ui.live.replaceChildren();
+		if (state.liveFrame || ui.live.childElementCount > 0) {
+			state.liveFrame = null;
+			ui.live.replaceChildren();
+		}
 		return;
 	}
+	const message = state.streaming;
 	const toolResults = collectToolResults(state.messages);
-	ui.live.replaceChildren(assistantMessage(state.streaming, toolResults, { streaming: true }));
+	let frame = state.liveFrame;
+	if (!frame || frame.timestamp !== message.timestamp || frame.node.parentElement !== ui.live) {
+		frame = assistantShell();
+		frame.timestamp = message.timestamp;
+		frame.node.classList.add("streaming");
+		markAppear(frame.node);
+		state.liveFrame = frame;
+		ui.live.replaceChildren(frame.node);
+	}
+	updateAssistantHead(frame, message);
+	syncAssistantContent(frame, message, toolResults, true);
 	ui.empty.classList.add("hidden");
 }
 
 function renderPending() {
+	const sig = JSON.stringify(state.pending);
+	if (sig === state.pendingSig) return;
+	state.pendingSig = sig;
 	const items = [];
 	for (const text of state.pending.steering) items.push({ mode: "steer", text });
 	for (const text of state.pending.followUp) items.push({ mode: "follow up", text });
@@ -690,11 +1133,17 @@ function updateBusyControls() {
 	const busy = state.busy;
 	ui.stop.classList.toggle("hidden", !busy || !state.key);
 	ui.queueMode.classList.toggle("hidden", !busy || !state.key);
-	ui.send.textContent = busy ? "Queue" : "Send";
+	const label = busy ? "Queue message" : "Send message";
+	if (ui.send.title !== label) {
+		ui.send.title = label;
+		ui.send.setAttribute("aria-label", label);
+	}
+	ui.send.classList.toggle("queueing", busy);
 	ui.send.disabled = !state.key || state.sending || (!ui.input.value.trim() && state.attachments.length === 0);
-	ui.hint.textContent = busy
+	const hint = busy
 		? `pi is working — messages are queued as “${ui.queueMode.value === "steer" ? "steer" : "follow up"}”`
 		: "Enter to send · Shift+Enter for a newline · paste or drop images to attach";
+	if (ui.hint.textContent !== hint) ui.hint.textContent = hint;
 	ui.compact.disabled = !state.key || busy;
 	ui.attach.disabled = !state.key;
 }
@@ -767,10 +1216,14 @@ function maybeScroll() {
 
 function applySnapshot(snapshot) {
 	const optimistic = state.messages.filter((message) => message.optimistic);
+	const keyChanged = snapshot.key !== state.key;
 	state.snapshot = snapshot;
 	state.key = snapshot.key;
 	state.cwd = snapshot.cwd;
-	state.messages = Array.isArray(snapshot.messages) ? snapshot.messages.slice() : [];
+	state.messages = reuseMessages(
+		state.messages,
+		Array.isArray(snapshot.messages) ? snapshot.messages : [],
+	);
 	for (const message of optimistic) {
 		if (!state.messages.some((existing) => existing.role === "user" && textOf(existing.content) === textOf(message.content))) {
 			state.messages.push(message);
@@ -781,6 +1234,12 @@ function applySnapshot(snapshot) {
 	if (!snapshot.isStreaming) {
 		state.streaming = null;
 		state.liveTools.clear();
+		state.liveFrame = null;
+	}
+	if (keyChanged) {
+		state.historyNodes = new WeakMap();
+		state.historyRendered = false;
+		state.pendingSig = "";
 	}
 	if (snapshot.sessionName) state.snapshot.sessionName = snapshot.sessionName;
 	ui.emptyCwd.textContent = snapshot.cwd;
@@ -795,7 +1254,7 @@ function applySnapshot(snapshot) {
 	renderBanner();
 	updateBusyControls();
 	updateConnection();
-	scrollToBottom();
+	if (state.autoScroll) scrollToBottom();
 }
 
 function scrollToBottom() {
@@ -823,6 +1282,7 @@ function handleEvent(event) {
 		case "agent_start": {
 			state.busy = true;
 			state.streaming = null;
+			state.liveFrame = null;
 			scheduleRender();
 			break;
 		}
@@ -867,7 +1327,7 @@ function handleEvent(event) {
 				status: "running",
 				output: "",
 			});
-			scheduleRender(true);
+			scheduleRender();
 			break;
 		}
 		case "tool_execution_update": {
@@ -881,7 +1341,7 @@ function handleEvent(event) {
 			if (text) live.output = text;
 			live.status = "running";
 			state.liveTools.set(event.toolCallId, live);
-			scheduleRender(true);
+			scheduleRender();
 			break;
 		}
 		case "tool_execution_end": {
@@ -889,7 +1349,7 @@ function handleEvent(event) {
 			live.status = event.isError ? "error" : "ok";
 			live.durationMs = event.durationMs;
 			state.liveTools.set(event.toolCallId, live);
-			scheduleRender(true);
+			scheduleRender();
 			break;
 		}
 		case "agent_end": {
@@ -907,7 +1367,7 @@ function handleEvent(event) {
 		}
 		case "queue_update": {
 			state.pending = { steering: [...(event.steering ?? [])], followUp: [...(event.followUp ?? [])] };
-			scheduleRender(true);
+			scheduleRender();
 			break;
 		}
 		case "compaction_start": {
@@ -1439,17 +1899,43 @@ function wire() {
 	ui.scrim.addEventListener("click", closeSidebar);
 
 	document.addEventListener("click", async (event) => {
-		const button = event.target.closest(".copy-btn");
-		if (!button) return;
-		const code = button.parentElement?.querySelector("pre")?.innerText ?? "";
-		try {
-			await navigator.clipboard.writeText(code);
-			button.textContent = "Copied";
-			setTimeout(() => {
-				button.textContent = "Copy";
-			}, 1200);
-		} catch {
-			toast("Could not copy to clipboard");
+		const expand = event.target.closest("[data-expand-output]");
+		if (expand) {
+			const full = expand.parentElement?.querySelector(".tool-output-full");
+			if (full) {
+				if (!expand.dataset.label) expand.dataset.label = expand.textContent;
+				const showing = !full.hidden;
+				full.hidden = showing;
+				expand.textContent = showing ? expand.dataset.label : "Show less";
+			}
+			return;
+		}
+
+		const copyButton = event.target.closest(".copybtn[data-copy-code]");
+		if (copyButton) {
+			const code = copyButton.closest(".codeblock")?.querySelector("pre")?.innerText ?? "";
+			try {
+				await navigator.clipboard.writeText(code);
+				copyButton.textContent = "Copied";
+				setTimeout(() => {
+					copyButton.textContent = "Copy";
+				}, 1200);
+			} catch {
+				toast("Could not copy to clipboard");
+			}
+			return;
+		}
+
+		const messageButton = event.target.closest("[data-copy-message]");
+		if (messageButton) {
+			const message = messageButton.closest(".msg");
+			const text = message?.querySelector(".msg-content, .user-bubble")?.innerText ?? "";
+			try {
+				await navigator.clipboard.writeText(text);
+				toast("Message copied");
+			} catch {
+				toast("Could not copy to clipboard");
+			}
 		}
 	});
 

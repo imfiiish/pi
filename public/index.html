@@ -1,13 +1,35 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="color-scheme" content="dark light" />
 		<title>pi web</title>
-		<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%23141720'/%3E%3Ctext x='50' y='72' font-size='64' text-anchor='middle' fill='%23f0a35e' font-family='Georgia,serif'%3E%CF%80%3C/text%3E%3C/svg%3E" />
+		<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%2315151d'/%3E%3Ctext x='50' y='72' font-size='64' text-anchor='middle' fill='%23b794f6' font-family='monospace'%3E%CF%80%3C/text%3E%3C/svg%3E" />
 		<link rel="stylesheet" href="/style.css" />
 	</head>
 	<body>
+		<svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+			<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+			<symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></symbol>
+			<symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" /></symbol>
+			<symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M21.4 11.6 12.3 20.7a6 6 0 0 1-8.5-8.5l8.4-8.4a4 4 0 0 1 5.7 5.7l-8.5 8.4a2 2 0 0 1-2.8-2.8l7.8-7.8" /></symbol>
+			<symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+			<symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8" /></symbol>
+			<symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6M8 13h8M8 17h5" /></symbol>
+			<symbol id="i-pencil" viewBox="0 0 24 24"><path d="M17 3a2.8 2.8 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5Z" /></symbol>
+			<symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></symbol>
+			<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" /></symbol>
+			<symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3Z" /></symbol>
+			<symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6" /></symbol>
+			<symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></symbol>
+			<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></symbol>
+			<symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></symbol>
+			<symbol id="i-brain" viewBox="0 0 24 24"><path d="M9.5 3A4 4 0 0 0 6 9a3.5 3.5 0 0 0-1 6.8A3.5 3.5 0 0 0 9 21h1V3ZM14.5 3A4 4 0 0 1 18 9a3.5 3.5 0 0 1 1 6.8A3.5 3.5 0 0 1 15 21h-1V3Z" /></symbol>
+			<symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a3 3 0 0 1-3 3H8l-5 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3Z" /></symbol>
+			<symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m21 15-5-5L5 21" /></symbol>
+		</svg>
+
 		<div class="app">
 			<aside id="sidebar" class="sidebar">
 				<div class="brand">
@@ -65,21 +87,31 @@
 				</section>
 
 				<footer class="composer-wrap">
-					<div id="attachments" class="attachments"></div>
 					<div id="composer" class="composer">
-						<button id="attach" class="icon-btn" title="Attach images" aria-label="Attach images">＋</button>
+						<div id="attachments" class="attachments"></div>
 						<input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple hidden />
-						<textarea id="input" rows="1" placeholder="Ask pi to build something…" spellcheck="false"></textarea>
-						<div class="composer-actions">
-							<select id="queue-mode" class="queue-mode hidden" title="How to queue a message while pi is working">
-								<option value="followUp">Follow up</option>
-								<option value="steer">Steer</option>
-							</select>
-							<button id="stop" class="stop-btn hidden" title="Stop (Esc)">■ Stop</button>
-							<button id="send" class="send-btn" title="Send (Enter)">Send</button>
+						<textarea id="input" class="input" rows="1" placeholder="Ask pi to build something…" spellcheck="false"></textarea>
+						<div class="composer-bar">
+							<div class="composer-left">
+								<button id="attach" class="icon-btn attach" title="Attach images" aria-label="Attach images">
+									<svg class="icon"><use href="#i-paperclip"></use></svg>
+								</button>
+							</div>
+							<div class="composer-right">
+								<select id="queue-mode" class="queue-mode hidden" title="How to queue a message while pi is working">
+									<option value="followUp">Follow up</option>
+									<option value="steer">Steer</option>
+								</select>
+								<button id="stop" class="icon-btn stop hidden" title="Stop (Esc)" aria-label="Stop">
+									<svg class="icon"><use href="#i-stop"></use></svg>
+								</button>
+								<button id="send" class="sendbtn" title="Send (Enter)" aria-label="Send">
+									<svg class="icon"><use href="#i-send"></use></svg>
+								</button>
+							</div>
 						</div>
 					</div>
-					<div id="hint" class="hint">Enter to send · Shift+Enter for a newline · paste or drop images to attach</div>
+					<div id="hint" class="composer-foot">Enter to send · Shift+Enter for a newline · paste or drop images to attach</div>
 				</footer>
 
 				<div id="stats" class="stats"></div>
@@ -87,6 +119,7 @@
 		</div>
 
 		<div id="toast" class="toast hidden" role="status"></div>
+		<script src="/vendor/highlight.min.js"></script>
 		<script type="module" src="/app.js"></script>
 	</body>
 </html>
