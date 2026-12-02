@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 /**
- * Build the single-file `piguin` executable.
+ * Build the single-file `pilot` executable.
  *
- *   npm run build:binary            → dist/piguin
- *   npm run build:binary -- --install  (also copy to ~/.local/bin/piguin)
+ *   npm run build:binary            → dist/pilot
+ *   npm run build:binary -- --install  (also copy to ~/.local/bin/pilot)
  *
  * How it works:
  *   1. collect server.mjs + public/ + prod node_modules into a gzipped archive
  *   2. bake the archive into a Node SEA (single executable application) as an asset
- *   3. the launcher unpacks it into ~/.cache/piguin/<build id> on first run and boots the server
+ *   3. the launcher unpacks it into ~/.cache/pilot/<build id> on first run and boots the server
  *
- * The result is a standalone binary: copy it anywhere and run `piguin` from any directory.
+ * The result is a standalone binary: copy it anywhere and run `pilot` from any directory.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -21,14 +21,14 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const BUILD_DIR = path.join(ROOT, "dist", "piguin-build");
+const BUILD_DIR = path.join(ROOT, "dist", "pilot-build");
 const STAGE = path.join(BUILD_DIR, "stage");
 const ARCHIVE = path.join(BUILD_DIR, "app.bin");
 const LAUNCHER = path.join(BUILD_DIR, "launcher.cjs");
 const CONFIG = path.join(BUILD_DIR, "sea-config.json");
-const OUTPUT = path.join(ROOT, "dist", "piguin");
+const OUTPUT = path.join(ROOT, "dist", "pilot");
 
-const MAGIC = "PIGUIN01";
+const MAGIC = "PILOT01";
 
 // Packages only needed for development (or other platforms) — keep the binary lean.
 const EXCLUDE = new Set([
@@ -42,7 +42,7 @@ const EXCLUDE = new Set([
 const EXCLUDE_SUFFIX = [/\.map$/, /\.ts$/, /\.d\.mts$/, /\.tgz$/];
 
 function log(message) {
-	console.log(`[piguin] ${message}`);
+	console.log(`[pilot] ${message}`);
 }
 
 function sizeLabel(bytes) {
@@ -54,7 +54,7 @@ function copyRuntime() {
 	for (const name of ["server.mjs", "package.json"]) {
 		fs.copyFileSync(path.join(ROOT, name), path.join(STAGE, name));
 	}
-	fs.copyFileSync(path.join(ROOT, "scripts", "piguin-bootstrap.cjs"), path.join(STAGE, "bootstrap.cjs"));
+	fs.copyFileSync(path.join(ROOT, "scripts", "pilot-bootstrap.cjs"), path.join(STAGE, "bootstrap.cjs"));
 	fs.cpSync(path.join(ROOT, "public"), path.join(STAGE, "public"), { recursive: true });
 	fs.cpSync(path.join(ROOT, "node_modules"), path.join(STAGE, "node_modules"), {
 		recursive: true,
@@ -128,7 +128,7 @@ function hashFile(file) {
 }
 
 function buildExecutable(buildId) {
-	const launcher = fs.readFileSync(path.join(ROOT, "scripts", "piguin-launcher.cjs"), "utf8");
+	const launcher = fs.readFileSync(path.join(ROOT, "scripts", "pilot-launcher.cjs"), "utf8");
 	fs.writeFileSync(LAUNCHER, launcher.replace("__BUILD_ID__", buildId));
 	fs.writeFileSync(
 		CONFIG,
@@ -152,7 +152,7 @@ function buildExecutable(buildId) {
 }
 
 function installBinary() {
-	const target = path.join(os.homedir(), ".local", "bin", "piguin");
+	const target = path.join(os.homedir(), ".local", "bin", "pilot");
 	fs.mkdirSync(path.dirname(target), { recursive: true });
 	fs.copyFileSync(OUTPUT, target);
 	fs.chmodSync(target, 0o755);
@@ -182,6 +182,6 @@ async function main() {
 }
 
 main().catch((error) => {
-	console.error(`[piguin] build failed: ${error?.stack || error}`);
+	console.error(`[pilot] build failed: ${error?.stack || error}`);
 	process.exit(1);
 });

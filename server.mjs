@@ -53,7 +53,7 @@ function parseArgs(argv) {
 			case "-h":
 				console.log(`pi web — web UI for the Pi coding agent
 
-Usage: piguin [options]          (or: npm start -- [options])
+Usage: pilot [options]          (or: npm start -- [options])
 
 Options:
   -p, --port <port>   Port to listen on (default: 3141)

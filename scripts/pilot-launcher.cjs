@@ -1,10 +1,10 @@
 /**
- * piguin launcher — entry point of the single executable application.
+ * pilot launcher — entry point of the single executable application.
  *
  * The executable embeds a gzipped archive of the whole app runtime (server.mjs, public/,
  * node_modules/). On first run it is unpacked into the user cache dir, then server.mjs is
  * imported from there, so the app behaves exactly like `npm start` — only the working
- * directory is taken from wherever you invoke `piguin`.
+ * directory is taken from wherever you invoke `pilot`.
  *
  * NOTE: this file must stay dependency-free (node builtins only) — it runs inside the SEA
  * snapshot, where only the archiver payload is available.
@@ -18,11 +18,11 @@ const zlib = require("node:zlib");
 
 const BUILD_ID = "__BUILD_ID__";
 const ASSET = "app.bin";
-const MAGIC = "PIGUIN01";
+const MAGIC = "PILOT01";
 
 function cacheRoot() {
-	const base = process.env.PIGUIN_CACHE_DIR || process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
-	return path.join(base, "piguin");
+	const base = process.env.PILOT_CACHE_DIR || process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
+	return path.join(base, "pilot");
 }
 
 function readArchive() {
@@ -80,7 +80,7 @@ function pruneStale(root, keep) {
 	for (const name of names) {
 		if (name === keep) continue;
 		try {
-			const marker = fs.statSync(path.join(root, name, ".piguin-ok"));
+			const marker = fs.statSync(path.join(root, name, ".pilot-ok"));
 			if (marker.mtimeMs < cutoff) fs.rmSync(path.join(root, name), { recursive: true, force: true });
 		} catch {
 			// not one of ours / already gone
@@ -91,7 +91,7 @@ function pruneStale(root, keep) {
 function ensureRuntime() {
 	const root = cacheRoot();
 	const dir = path.join(root, BUILD_ID);
-	const marker = path.join(dir, ".piguin-ok");
+	const marker = path.join(dir, ".pilot-ok");
 	if (fs.existsSync(marker) && fs.existsSync(path.join(dir, "server.mjs"))) {
 		const now = new Date();
 		try {
@@ -105,16 +105,16 @@ function ensureRuntime() {
 
 	const buf = readArchive();
 	if (!buf) {
-		// Running from source (node scripts/piguin-launcher.cjs) — use the repo checkout.
+		// Running from source (node scripts/pilot-launcher.cjs) — use the repo checkout.
 		return path.join(__dirname, "..");
 	}
 
 	const tmp = `${dir}.tmp-${process.pid}`;
-	process.stderr.write(`piguin: unpacking runtime to ${dir} (first run only)…\n`);
+	process.stderr.write(`pilot: unpacking runtime to ${dir} (first run only)…\n`);
 	fs.rmSync(tmp, { recursive: true, force: true });
 	fs.mkdirSync(tmp, { recursive: true });
 	extract(buf, tmp);
-	fs.writeFileSync(path.join(tmp, ".piguin-ok"), BUILD_ID);
+	fs.writeFileSync(path.join(tmp, ".pilot-ok"), BUILD_ID);
 	fs.rmSync(dir, { recursive: true, force: true });
 	try {
 		fs.renameSync(tmp, dir);
