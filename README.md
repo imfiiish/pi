@@ -1,108 +1,106 @@
-# π pi web
+# π pilot
 
-给 [Pi coding agent](https://pi.dev) 做的本地 Web UI。基于 `@earendil-works/pi-coding-agent` SDK，在 Node 进程内直接驱动 Pi，通过 SSE 把回复、思考过程、工具调用和终端输出实时推送到浏览器。
+A local web UI for the [Pi coding agent](https://pi.dev). Built on the `@earendil-works/pi-coding-agent` SDK, it drives Pi directly inside a Node process and streams replies, reasoning, tool calls, and terminal output to the browser over SSE.
 
 ![screenshot](docs/screenshot.png)
 
-## 功能
+## Features
 
-- **流式对话**：文本、思考过程、工具调用、工具结果实时渲染，Markdown + 代码块 + 复制按钮。
-- **工具可视化**：`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls` 等工具以卡片展示，结果可折叠；`edit` 显示彩色 diff，`bash` 显示命令和输出。
-- **会话管理**：侧边栏列出当前工作目录的历史会话，可新建、切换、重命名、删除（删除会移除磁盘上的 `.jsonl`）；会话持久化在 Pi 默认的 `~/.pi/agent/sessions`，CLI 里也能继续。
-- **切换工作目录**：侧栏底部点文件夹图标可切换 workspace（支持相对路径和 `~`，输入时 `Tab` 补全目录并在候选间循环，方向键选择、`Enter` 确认），切换后关闭已打开会话、按新目录列出历史会话。
-- **Clone（克隆）**：把当前分支复制成一个新的会话文件继续对话，原会话保持不变。
-- **Tree（会话树）**：以列表展示会话的整棵树（用户/助手/工具/压缩/分支摘要等），可搜索、跳转到任意节点继续；可选让模型总结被放弃的分支。
-- **模型与思考等级**：下拉框切换可用模型、thinking level（`off` / `low` / `high` / `max` 等，由模型能力决定）。
-- **运行控制**：中止当前运行、手动 compact 上下文、导出会话为独立 HTML。
-- **排队消息**：Pi 工作时继续发送消息，可选择 `follow up`（等当前任务结束）或 `steer`（当前回合结束后插入）。
-- **图片附件**：点击 `＋`、粘贴或拖拽图片作为视觉输入。
-- **统计栏**：token 用量、缓存命中、费用、上下文占用比例、工具调用次数。
-- **响应式布局**：桌面双栏，移动端抽屉式侧边栏。
+- **Streaming chat**: text, reasoning, tool calls, and tool results render live, with Markdown, code blocks, and copy buttons.
+- **Tool visualization**: `read` / `write` / `edit` / `bash` / `grep` / `find` / `ls` and other tools appear as cards with collapsible results; `edit` shows a colorized diff, `bash` shows the command and output.
+- **Session management**: the sidebar lists past sessions for the current workspace; create, switch, rename, or delete them (deleting removes the `.jsonl` file on disk). Sessions persist in Pi's default `~/.pi/agent/sessions` and can be resumed from the CLI.
+- **Workspace switching**: use the folder icon at the bottom of the sidebar to change workspace (relative paths and `~` are supported; `Tab` completes directory names and cycles through candidates, arrow keys select, and `Enter` confirms). Switching closes open sessions and lists history for the new directory.
+- **Clone**: copy the current branch into a new session file and continue there, leaving the original untouched.
+- **Tree**: shows the whole session tree as a list (user/assistant/tool/compaction/branch summaries, etc.); search and jump to any node to continue, optionally having the model summarize abandoned branches.
+- **Models and thinking levels**: dropdowns for available models and thinking levels (`off` / `low` / `high` / `max`, depending on model capabilities).
+- **Run controls**: abort the current run, compact context manually, or export the session as a standalone HTML file.
+- **Queued messages**: keep sending messages while Pi is working, choosing `follow up` (wait until the current task finishes) or `steer` (insert after the current turn).
+- **Image attachments**: click `+`, paste, or drag and drop images as visual input.
+- **Stats bar**: token usage, cache hits, cost, context usage, and tool call count.
+- **Responsive layout**: two columns on desktop, drawer-style sidebar on mobile.
 
-## 运行
+## Running
 
-需要 Node.js >= 22.19，以及已经配置好的 Pi 凭据（在 CLI 中执行过 `/login`，或设置了 provider API key）。
+Requires Node.js >= 22.19 and configured Pi credentials (run `/login` in the CLI, or set a provider API key).
 
 ```bash
 npm install
 npm start
 ```
 
-然后打开 <http://127.0.0.1:3141/>。
+Then open <http://127.0.0.1:3141/>.
 
 ```bash
-# 指定工作目录和端口
+# Specify workspace and port
 npm start -- --cwd /path/to/project --port 8080
 
-# 启动后自动打开浏览器
+# Open the browser automatically
 npm start -- --open
 ```
 
-| 选项 | 说明 |
+| Option | Description |
 | --- | --- |
-| `-p, --port <port>` | 监听端口，默认 `3141` |
-| `--host <host>` | 绑定地址，默认 `127.0.0.1` |
-| `-C, --cwd <dir>` | Pi 的工作目录，默认当前目录 |
-| `--open` | 用系统浏览器打开 |
+| `-p, --port <port>` | Port to listen on, default `3141` |
+| `--host <host>` | Address to bind, default `127.0.0.1` |
+| `-C, --cwd <dir>` | Pi workspace, default current directory |
+| `--open` | Open in the system browser |
 
-开发时可用 `npm run dev`（`node --watch`），修改前端文件后刷新浏览器即可。
+During development, use `npm run dev` (`node --watch`); refresh the browser after changing frontend files.
 
-## 打包成单文件可执行（pilot）
+## Build a single-file executable (pilot)
 
 ```bash
-npm run build:binary              # → dist/pilot（约 77 MB，自带 Node 运行时）
-npm run build:binary -- --install # 同时安装到 ~/.local/bin/pilot
+npm run build:binary              # → dist/pilot (~77 MB, bundles the Node runtime)
+npm run build:binary -- --install # also install to ~/.local/bin/pilot
 ```
 
-`dist/pilot` 是单文件可执行程序（Node SEA），内嵌了 `server.mjs`、`public/` 和 `node_modules`。
-第一次运行时会把运行时解压到 `~/.cache/pilot/<build id>/`（可用 `PILOT_CACHE_DIR` 改位置），之后直接复用；
-超过 30 天没用的旧版本会自动清理。
+`dist/pilot` is a single executable (Node SEA) with `server.mjs`, `public/`, and `node_modules` embedded. On first run it extracts the runtime to `~/.cache/pilot/<build id>/` (override with `PILOT_CACHE_DIR`) and reuses it afterward. Old versions unused for more than 30 days are cleaned up automatically.
 
-所以可以把它拷到任何地方，在任何目录下直接启动：
+Copy it anywhere and start it from any directory:
 
 ```bash
 cd ~/some/project
-pilot                 # 默认监听 3141，工作目录就是当前目录
+pilot                 # listens on 3141 by default, uses the current directory as workspace
 pilot -p 8080 --open
 ```
 
-> `--install` 会写入 `~/.local/bin`；如果该目录不在 PATH 里，在 `~/.config/fish/config.fish`（或 `~/.bashrc`）中加一行即可：
+> `--install` writes to `~/.local/bin`. If that directory is not in your `PATH`, add this line to `~/.config/fish/config.fish` (or `~/.bashrc`):
 > `contains $HOME/.local/bin $PATH; or set -gx PATH $HOME/.local/bin $PATH`
-> 重新构建后旧版本缓存目录会自动过期清理，无需手动删除。
+> Rebuilding automatically expires the old cache directory, so no manual cleanup is needed.
 
-## 工作原理
-
-```
-浏览器 ── HTTP/SSE ──> server.mjs ── pi SDK ──> 模型 / 工具 / 会话文件
-```
-
-- `server.mjs` 用 SDK 的 `createAgentSession()` 为每个打开的会话创建 `AgentSession`，并订阅 `AgentSessionEvent`。
-- 浏览器通过 `GET /api/sessions/:key/events` 建立 SSE 连接接收事件；`POST /api/sessions/:key/prompt` 发送消息，`/abort`、`/compact`、`/model`、`/thinking` 控制运行。
-- 克隆用 SDK 的 `SessionManager.createBranchedSession()` 生成新文件后重建 `AgentSession`；会话树用 `SessionManager.getTree()` 渲染，跳转走 `AgentSession.navigateTree()`（同一文件内移动 leaf）。
-- 会话按需加载，10 分钟无人连接后自动从内存释放（磁盘文件保留，可随时从侧边栏重新打开）。
-- 前端是零构建的原生 ES modules，`marked` 渲染 Markdown，`DOMPurify` 清洗 HTML，`highlight.js`（`public/vendor/`）做代码高亮，`express` 直接托管 `node_modules` 里的两个 ESM 文件。
-- 对话区的视觉与交互沿用 pi-RPC 的样式：头像 + 消息体、用户气泡、思考卡片、带图标/状态/折叠的工具卡片、带语言栏和复制按钮的代码块。
-
-主要文件：
+## How it works
 
 ```
-server.mjs          HTTP API、SSE、会话生命周期
-public/index.html   页面结构
-public/app.js       前端逻辑：SSE、渲染、输入
-public/style.css    样式
+Browser ── HTTP/SSE ──> server.mjs ── pi SDK ──> models / tools / session files
 ```
 
-## 安全说明
+- `server.mjs` uses the SDK's `createAgentSession()` to create an `AgentSession` for every open session and subscribes to `AgentSessionEvent`.
+- The browser receives events over SSE via `GET /api/sessions/:key/events`; `POST /api/sessions/:key/prompt` sends messages, while `/abort`, `/compact`, `/model`, and `/thinking` control the run.
+- Cloning uses `SessionManager.createBranchedSession()` to create a new file and then rebuilds the `AgentSession`; the session tree is rendered from `SessionManager.getTree()`, and navigation uses `AgentSession.navigateTree()` (moving the leaf within the same file).
+- Sessions are loaded on demand and released from memory after 10 minutes without a client (the file stays on disk and can be reopened from the sidebar).
+- The frontend is build-free native ES modules: `marked` renders Markdown, `DOMPurify` sanitizes HTML, `highlight.js` (in `public/vendor/`) provides syntax highlighting, and `express` serves the two ESM files from `node_modules`.
+- The chat area's look and feel follows pi-RPC: avatar + message body, user bubbles, reasoning cards, tool cards with icons/status/collapse, and code blocks with a language bar and copy button.
 
-- 默认只监听 `127.0.0.1`，没有登录鉴权。**不要**在不可信网络上用 `--host 0.0.0.0` 暴露它——拿到页面的人可以让 agent 在你的机器上读写文件、执行命令。
-- 页面内容经过 DOMPurify 清洗，并设置了 CSP，避免模型输出注入脚本。
-- 同一个会话文件不要同时被 Pi CLI 和 Web UI 打开写入。Web UI 默认新建会话，历史会话按需打开；CLI 正在运行的会话请等它结束后再从 Web UI 继续。
+Main files:
 
-## 已知限制
+```
+server.mjs          HTTP API, SSE, session lifecycle
+public/index.html   page structure
+public/app.js       frontend logic: SSE, rendering, input
+public/style.css    styles
+```
 
-- 只服务启动时指定的一个工作目录；切换项目需要重启（不同端口）。
-- 扩展的交互式 UI（`ctx.ui.select/confirm/input`）在 Web 端没有对应实现；依赖对话框的扩展命令可能不可用。普通工具、skill、prompt template 和大部分扩展仍正常工作。
-- 图片附件受模型视觉能力限制。
+## Security
+
+- By default it listens only on `127.0.0.1` and has no authentication. **Do not** expose it with `--host 0.0.0.0` on an untrusted network—anyone who can reach the page can make the agent read/write files and run commands on your machine.
+- Page content is sanitized with DOMPurify and protected by a CSP to prevent script injection from model output.
+- Do not open the same session file for writing in both the Pi CLI and the web UI at the same time. The web UI creates new sessions by default and opens historical sessions on demand; wait for a CLI session to finish before continuing it in the web UI.
+
+## Known limitations
+
+- Serves only the single workspace specified at startup; switching projects requires a restart (on a different port).
+- Interactive extension UI (`ctx.ui.select/confirm/input`) has no web equivalent; extension commands that depend on dialogs may not work. Regular tools, skills, prompt templates, and most extensions still work.
+- Image attachments depend on the model's vision capabilities.
 
 ## License
 
