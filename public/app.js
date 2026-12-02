@@ -102,6 +102,7 @@ const state = {
 	streaming: null,
 	liveTools: new Map(),
 	toolCards: new Map(),
+	toolExpanded: new Map(),
 	liveFrame: null,
 	historyNodes: new WeakMap(),
 	historyRendered: false,
@@ -828,6 +829,14 @@ function toolBodyHtml({ name, args, result, partial, running, isError, rawArgs =
 function toolCard(call, result, live) {
 	const details = el("details", "tool");
 	updateToolCard(details, call, result, live, { initial: true });
+	// Remember manual expand/collapse so later status updates don't override it.
+	// The native <details> toggle runs after this click handler, so invert.
+	details.addEventListener("click", (event) => {
+		const head = event.target.closest(".tool-head");
+		if (!head || head.parentElement !== details) return;
+		const id = details.dataset.toolcallid;
+		if (id) state.toolExpanded.set(id, !details.open);
+	});
 	return details;
 }
 
@@ -872,7 +881,6 @@ function updateToolCard(details, call, result, live, { initial = false } = {}) {
 	].join("|");
 	if (!initial && details.__sig === sig) return;
 
-	const previous = details.dataset.status;
 	details.__sig = sig;
 	details.className = `tool ${status}`;
 	details.dataset.status = status;
@@ -881,11 +889,11 @@ function updateToolCard(details, call, result, live, { initial = false } = {}) {
 		details.dataset.toolcallid = toolCallId;
 		state.toolCards.set(toolCallId, details);
 	}
-	if (initial) {
-		if (status === "running" || status === "error" || status === "pending") details.open = true;
-	} else if ((status === "running" && previous !== "running") || (status === "error" && previous !== "error")) {
-		details.open = true;
-	}
+	// Match pi-RPC: open while running/pending or on error, then collapse to the
+	// header once the tool finishes unless the user toggled it manually.
+	let expanded = running || status === "error" || status === "pending";
+	if (toolCallId && state.toolExpanded.has(toolCallId)) expanded = state.toolExpanded.get(toolCallId);
+	if (details.open !== expanded) details.open = expanded;
 
 	let head = details.querySelector(":scope > .tool-head");
 	if (!head) {
@@ -1571,6 +1579,7 @@ function applySnapshot(snapshot) {
 		state.historyRendered = false;
 		state.pendingSig = "";
 		state.toolCards.clear();
+		state.toolExpanded.clear();
 	}
 	if (snapshot.sessionName) state.snapshot.sessionName = snapshot.sessionName;
 	ui.emptyCwd.textContent = snapshot.cwd;
@@ -1872,6 +1881,7 @@ async function openSession({ sessionPath } = {}, { quiet = false } = {}) {
 	state.streaming = null;
 	state.liveTools.clear();
 	state.toolCards.clear();
+	state.toolExpanded.clear();
 	state.liveFrame = null;
 	for (const timer of state.toolTimers.values()) clearTimeout(timer);
 	state.toolTimers.clear();
