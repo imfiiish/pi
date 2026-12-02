@@ -2137,10 +2137,12 @@ details.notice summary::-webkit-details-marker {
 
 .workspace-card {
 	width: min(560px, 100%);
+	min-height: min(440px, 74vh);
 }
 
 .workspace-body {
 	display: flex;
+	flex: 1;
 	flex-direction: column;
 	gap: 9px;
 	padding: 16px;
@@ -2151,6 +2153,7 @@ details.notice summary::-webkit-details-marker {
 }
 
 .workspace-body .modal-note {
+	margin-top: auto;
 	text-align: left;
 	white-space: normal;
 }

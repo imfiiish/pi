@@ -2439,9 +2439,10 @@ async function completeWorkspacePath() {
 	if (!data) return;
 	const entries = workspaceCompletion.entries;
 	if (entries.length === 0) return;
-	const highlighted = workspaceCompletion.index >= 0 ? entries[workspaceCompletion.index] : null;
-	if (highlighted) {
-		await acceptWorkspaceSuggestion(highlighted);
+	// Once something is highlighted, Tab keeps cycling through the matches instead of accepting.
+	// Enter (or a click) opens the highlighted directory.
+	if (workspaceCompletion.index >= 0) {
+		moveWorkspaceSuggestion(1);
 		return;
 	}
 	if (entries.length === 1) {
@@ -2453,10 +2454,8 @@ async function completeWorkspacePath() {
 		ui.workspaceInput.value = workspaceCompletion.base + common;
 		caretToEnd();
 		await loadWorkspaceSuggestions();
-		selectWorkspaceSuggestion(0);
-		return;
 	}
-	// Ambiguous with nothing left to extend: highlight the first match so the next Tab accepts it.
+	// Highlight the first match; the next Tab moves to the next one.
 	selectWorkspaceSuggestion(0);
 }
 
@@ -2473,7 +2472,7 @@ function openWorkspace() {
 	resetWorkspaceSuggestions();
 	ui.workspaceInput.value = state.cwd ?? "";
 	ui.workspaceNote.textContent =
-		"Relative paths resolve from the current workspace; ~ is expanded. Tab completes directories.";
+		"Relative paths resolve from the current workspace; ~ is expanded. Tab cycles directory matches; Enter opens.";
 	ui.workspaceCurrent.textContent = state.cwd ?? "";
 	ui.workspaceModal.classList.remove("hidden");
 	ui.workspaceInput.focus();
