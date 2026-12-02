@@ -6,6 +6,7 @@
  */
 
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -58,7 +59,7 @@ Usage: pilot [options]          (or: npm start -- [options])
 Options:
   -p, --port <port>   Port to listen on (default: 3141)
       --host <host>   Host/interface to bind (default: 127.0.0.1)
-  -C, --cwd <dir>     Workspace directory (default: current directory)
+  -C, --cwd <dir>     Initial workspace (default: current directory)
       --open          Open the UI in your browser
   -h, --help          Show this help`);
 				process.exit(0);
@@ -76,8 +77,218 @@ function die(message) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-let CWD = path.resolve(opts.cwd);
-if (!fs.existsSync(CWD) || !fs.statSync(CWD).isDirectory()) die(`Workspace is not a directory: ${CWD}`);
+const START_CWD = path.resolve(opts.cwd);
+if (!fs.existsSync(START_CWD) || !fs.statSync(START_CWD).isDirectory()) {
+	die(`Workspace is not a directory: ${START_CWD}`);
+}
+
+// ---------------------------------------------------------------------------
+// Workspace registry
+// ---------------------------------------------------------------------------
+
+const WORKSPACES_FILE =
+	process.env.PILOT_WORKSPACES_FILE || path.join(os.homedir(), ".pi", "pilot", "workspaces.json");
+
+/** @typedef {{ id: string, path: string, title: string | null, createdAt: number, updatedAt: number }} Workspace */
+
+/** Canonicalize a directory so the same folder is not registered twice. */
+function canonicalWorkspacePath(input) {
+	const resolved = path.resolve(expandHome(input));
+	try {
+		return fs.realpathSync.native(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
+function workspaceIdFor(workspacePath) {
+	return crypto.createHash("sha1").update(workspacePath).digest("hex").slice(0, 12);
+}
+
+function defaultWorkspaceTitle(workspacePath) {
+	return path.basename(workspacePath) || workspacePath;
+}
+
+function workspaceTitle(workspace) {
+	return workspace.title?.trim() || defaultWorkspaceTitle(workspace.path);
+}
+
+function workspaceView(workspace) {
+	return {
+		id: workspace.id,
+		path: workspace.path,
+		title: workspaceTitle(workspace),
+		customTitle: Boolean(workspace.title?.trim()),
+		createdAt: workspace.createdAt,
+		updatedAt: workspace.updatedAt,
+	};
+}
+
+function loadWorkspaces() {
+	let raw;
+	try {
+		raw = JSON.parse(fs.readFileSync(WORKSPACES_FILE, "utf8"));
+	} catch (error) {
+		if (error.code !== "ENOENT") console.error("[pi-web] Failed to read workspaces:", errorMessage(error));
+		return [];
+	}
+	const list = Array.isArray(raw) ? raw : raw?.workspaces;
+	if (!Array.isArray(list)) return [];
+
+	const seen = new Set();
+	const loaded = [];
+	for (const entry of list) {
+		if (!entry || typeof entry.path !== "string" || !entry.path) continue;
+		const workspacePath = canonicalWorkspacePath(entry.path);
+		if (seen.has(workspacePath)) continue;
+		seen.add(workspacePath);
+		loaded.push({
+			id: typeof entry.id === "string" && entry.id ? entry.id : workspaceIdFor(workspacePath),
+			path: workspacePath,
+			title: typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : null,
+			createdAt: Number(entry.createdAt) || Date.now(),
+			updatedAt: Number(entry.updatedAt) || Date.now(),
+		});
+	}
+	return loaded;
+}
+
+function saveWorkspaces() {
+	try {
+		fs.mkdirSync(path.dirname(WORKSPACES_FILE), { recursive: true });
+		const temp = `${WORKSPACES_FILE}.${process.pid}.tmp`;
+		fs.writeFileSync(temp, `${JSON.stringify({ version: 1, workspaces }, null, 2)}\n`, { mode: 0o600 });
+		fs.renameSync(temp, WORKSPACES_FILE);
+	} catch (error) {
+		console.error("[pi-web] Failed to save workspaces:", errorMessage(error));
+	}
+}
+
+/** @type {Workspace[]} */
+let workspaces = loadWorkspaces();
+
+function findWorkspace(id) {
+	return workspaces.find((workspace) => workspace.id === id);
+}
+
+function findWorkspaceByPath(workspacePath) {
+	const resolved = canonicalWorkspacePath(workspacePath);
+	return workspaces.find((workspace) => workspace.path === resolved);
+}
+
+function ensureWorkspace(workspacePath, { title = null, front = false } = {}) {
+	const resolved = canonicalWorkspacePath(workspacePath);
+	const existing = workspaces.find((workspace) => workspace.path === resolved);
+	if (existing) return { workspace: existing, created: false };
+
+	const now = Date.now();
+	const workspace = {
+		id: workspaceIdFor(resolved),
+		path: resolved,
+		title: title?.trim() ? title.trim() : null,
+		createdAt: now,
+		updatedAt: now,
+	};
+	if (front) workspaces.unshift(workspace);
+	else workspaces.push(workspace);
+	saveWorkspaces();
+	return { workspace, created: true };
+}
+
+// The directory passed on the command line is always available, even on a fresh install.
+ensureWorkspace(START_CWD);
+
+function defaultWorkspace() {
+	return findWorkspaceByPath(START_CWD) ?? workspaces[0];
+}
+
+/** Validate a directory before registering it as a workspace. */
+function assertWorkspaceDirectory(workspacePath) {
+	let stat;
+	try {
+		stat = fs.statSync(workspacePath);
+	} catch {
+		throw new HttpError(400, `Directory not found: ${workspacePath}`);
+	}
+	if (!stat.isDirectory()) throw new HttpError(400, `Not a directory: ${workspacePath}`);
+	try {
+		fs.accessSync(workspacePath, fs.constants.R_OK | fs.constants.X_OK);
+	} catch {
+		throw new HttpError(400, `Directory is not readable: ${workspacePath}`);
+	}
+}
+
+function runPickerCommand(command, args) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk;
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk;
+		});
+		child.on("error", reject);
+		child.on("close", (code) => resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
+	});
+}
+
+/** Open the host's native folder chooser and return the selected directory, or null when cancelled. */
+async function pickDirectory(startDirectory) {
+	const title = "Add a workspace to pi web";
+	const start = startDirectory ? `${startDirectory}${path.sep}` : undefined;
+
+	if (process.platform === "darwin") {
+		const script = `POSIX path of (choose folder with prompt "${title}")`;
+		try {
+			const result = await runPickerCommand("osascript", ["-e", script]);
+			return result.code === 0 && result.stdout ? result.stdout.replace(/\/$/, "") || "/" : null;
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
+			throw new HttpError(501, "Could not open the macOS folder chooser");
+		}
+	}
+
+	if (process.platform === "win32") {
+		const script = [
+			"Add-Type -AssemblyName System.Windows.Forms;",
+			"$d = New-Object System.Windows.Forms.FolderBrowserDialog;",
+			`$d.Description = '${title}';`,
+			"if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }",
+		].join(" ");
+		try {
+			const result = await runPickerCommand("powershell.exe", ["-NoProfile", "-STA", "-Command", script]);
+			return result.code === 0 && result.stdout ? result.stdout.split(/\r?\n/)[0] : null;
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
+			throw new HttpError(501, "Could not open the Windows folder chooser");
+		}
+	}
+
+	const candidates = [
+		["zenity", ["--file-selection", "--directory", `--title=${title}`, ...(start ? [`--filename=${start}`] : [])]],
+		["kdialog", ["--getexistingdirectory", ...(start ? [start] : []), "--title", title]],
+		["yad", ["--file", "--directory", `--title=${title}`, ...(start ? [`--filename=${start}`] : [])]],
+		["qarma", ["--file-selection", "--directory", `--title=${title}`, ...(start ? [`--filename=${start}`] : [])]],
+		["matedialog", ["--file-selection", "--directory", `--title=${title}`, ...(start ? [`--filename=${start}`] : [])]],
+	];
+
+	for (const [command, args] of candidates) {
+		try {
+			const result = await runPickerCommand(command, args);
+			if (result.code === 0 && result.stdout) return result.stdout.split(/\r?\n/)[0];
+			if (result.code !== 1 && result.stderr) {
+				throw new HttpError(500, result.stderr.split(/\r?\n/)[0]);
+			}
+			return null;
+		} catch (error) {
+			if (error.code === "ENOENT") continue;
+			throw error;
+		}
+	}
+	throw new HttpError(501, "No native folder chooser found; install zenity or kdialog");
+}
 
 // ---------------------------------------------------------------------------
 // Pi model runtime + model catalog
@@ -146,28 +357,15 @@ function expandHome(input) {
 	return input;
 }
 
-/** Longest common prefix of a list of names, compared case-insensitively. */
-function commonPrefixOf(names) {
-	if (names.length === 0) return "";
-	let prefix = names[0];
-	for (let i = 1; i < names.length && prefix; i++) {
-		const other = names[i];
-		let j = 0;
-		while (j < prefix.length && j < other.length && prefix[j].toLowerCase() === other[j].toLowerCase()) j++;
-		prefix = prefix.slice(0, j);
-	}
-	return prefix;
-}
-
 /** Resolve a user-typed path (relative, absolute or ~-prefixed) to an absolute directory. */
-function resolveWorkspacePath(input) {
+function resolveWorkspacePath(input, base = START_CWD) {
 	const expanded = expandHome(input === "" ? "." : input);
-	return path.resolve(CWD, expanded);
+	return path.resolve(base, expanded);
 }
 
-async function listStoredSessions() {
+async function listStoredSessions(workspacePath) {
 	try {
-		const infos = await SessionManager.list(CWD);
+		const infos = await SessionManager.list(workspacePath);
 		return infos.map((info) => ({
 			id: info.id,
 			path: info.path,
@@ -179,34 +377,68 @@ async function listStoredSessions() {
 			firstMessage: info.firstMessage?.slice(0, 300) ?? "",
 		}));
 	} catch (error) {
-		console.error("[pi-web] Failed to list sessions:", errorMessage(error));
+		console.error(`[pi-web] Failed to list sessions for ${workspacePath}:`, errorMessage(error));
 		return [];
 	}
 }
 
-async function resolveSessionPath(sessionPathOrId) {
-	const stored = await listStoredSessions();
-	const match = stored.find((s) => s.path === sessionPathOrId || s.id === sessionPathOrId);
-	if (!match) throw new HttpError(404, "Session not found");
-	return match.path;
+async function listWorkspaceGroups() {
+	return Promise.all(
+		workspaces.map(async (workspace) => {
+			let missing = false;
+			try {
+				if (!fs.statSync(workspace.path).isDirectory()) missing = true;
+			} catch {
+				missing = true;
+			}
+			return {
+				...workspaceView(workspace),
+				missing,
+				sessions: missing ? [] : await listStoredSessions(workspace.path),
+			};
+		}),
+	);
 }
 
-async function createSessionRecord({ sessionPath } = {}) {
+async function findStoredSession(sessionPathOrId) {
+	for (const workspace of workspaces) {
+		try {
+			if (!fs.statSync(workspace.path).isDirectory()) continue;
+		} catch {
+			continue;
+		}
+		const stored = await listStoredSessions(workspace.path);
+		const match = stored.find((session) => session.path === sessionPathOrId || session.id === sessionPathOrId);
+		if (match) return { session: match, workspace };
+	}
+	throw new HttpError(404, "Session not found");
+}
+
+async function createSessionRecord({ sessionPath, workspaceId } = {}) {
 	let manager;
+	let workspace;
 	let path = null;
+	let sessionCwd;
 	if (sessionPath) {
-		path = await resolveSessionPath(sessionPath);
+		const found = await findStoredSession(sessionPath);
+		workspace = found.workspace;
+		path = found.session.path;
 		// Never open two AgentSessions on the same JSONL file: they would both append to it.
 		for (const existing of sessions.values()) {
 			if (existing.session.sessionFile === path) return existing;
 		}
-		manager = SessionManager.open(path);
+		sessionCwd = workspace.path;
+		manager = SessionManager.open(path, undefined, sessionCwd);
 	} else {
-		manager = SessionManager.create(CWD);
+		workspace = workspaceId ? findWorkspace(workspaceId) : defaultWorkspace();
+		if (!workspace) throw new HttpError(400, "Workspace not found");
+		assertWorkspaceDirectory(workspace.path);
+		sessionCwd = workspace.path;
+		manager = SessionManager.create(sessionCwd);
 	}
 
 	const { session, modelFallbackMessage } = await createAgentSession({
-		cwd: CWD,
+		cwd: sessionCwd,
 		modelRuntime,
 		sessionManager: manager,
 	});
@@ -214,6 +446,8 @@ async function createSessionRecord({ sessionPath } = {}) {
 	const record = {
 		key: crypto.randomUUID(),
 		session,
+		workspaceId: workspace.id,
+		cwd: sessionCwd,
 		clients: new Set(),
 		createdAt: Date.now(),
 		lastActivity: Date.now(),
@@ -299,9 +533,9 @@ async function bindSessionExtensions(session) {
 
 /** Swap the AgentSession behind a record to another session file (clone / fork). */
 async function replaceSession(record, sessionPath) {
-	const manager = SessionManager.open(sessionPath);
+	const manager = SessionManager.open(sessionPath, undefined, record.cwd);
 	const { session, modelFallbackMessage } = await createAgentSession({
-		cwd: CWD,
+		cwd: record.cwd,
 		modelRuntime,
 		sessionManager: manager,
 	});
@@ -401,7 +635,8 @@ function serializeState(record) {
 	}
 	return {
 		key: record.key,
-		cwd: CWD,
+		cwd: record.cwd,
+		workspaceId: record.workspaceId,
 		sessionId: session.sessionId,
 		sessionFile: session.sessionFile ?? null,
 		sessionName: session.sessionName ?? null,
@@ -479,23 +714,122 @@ const wrap = (handler) => (req, res, next) => {
 
 app.get("/api/bootstrap", wrap(async (_req, res) => {
 	const models = await getModels();
+	const groups = await listWorkspaceGroups();
+	const initial = findWorkspaceByPath(START_CWD) ?? defaultWorkspace();
 	res.json({
 		version: VERSION,
-		cwd: CWD,
-		sessionDir: SessionManager.create(CWD).getSessionDir(),
+		cwd: initial?.path ?? START_CWD,
+		sessionDir: SessionManager.create(initial?.path ?? START_CWD).getSessionDir(),
 		models: models.list,
 		modelsError: models.error ?? null,
-		sessions: await listStoredSessions(),
+		workspaces: groups,
+		sessions: groups.flatMap((workspace) =>
+			workspace.sessions.map((session) => ({ ...session, workspaceId: workspace.id })),
+		),
 	});
 }));
 
+app.get("/api/workspaces", wrap(async (_req, res) => {
+	res.json({ workspaces: await listWorkspaceGroups() });
+}));
+
+app.post("/api/workspaces", wrap(async (req, res) => {
+	const requested = typeof req.body?.path === "string" ? req.body.path.trim() : "";
+	if (!requested) throw new HttpError(400, "path is required");
+	const baseInput = typeof req.body?.base === "string" && req.body.base.trim() ? req.body.base.trim() : START_CWD;
+	const base = resolveWorkspacePath(baseInput, START_CWD);
+	const resolved = canonicalWorkspacePath(resolveWorkspacePath(requested, base));
+	assertWorkspaceDirectory(resolved);
+	const title = typeof req.body?.title === "string" ? req.body.title : null;
+	const { workspace, created } = ensureWorkspace(resolved, { title });
+	res.json({
+		workspace: workspaceView(workspace),
+		created,
+		workspaces: await listWorkspaceGroups(),
+	});
+}));
+
+app.post("/api/workspaces/pick", wrap(async (req, res) => {
+	const baseInput = typeof req.body?.base === "string" && req.body.base.trim() ? req.body.base.trim() : START_CWD;
+	let base = resolveWorkspacePath(baseInput, START_CWD);
+	try {
+		if (!fs.statSync(base).isDirectory()) base = START_CWD;
+	} catch {
+		base = START_CWD;
+	}
+	const picked = await pickDirectory(base);
+	if (!picked) {
+		res.json({ cancelled: true });
+		return;
+	}
+	const resolved = canonicalWorkspacePath(picked);
+	assertWorkspaceDirectory(resolved);
+	const { workspace, created } = ensureWorkspace(resolved);
+	res.json({
+		workspace: workspaceView(workspace),
+		created,
+		workspaces: await listWorkspaceGroups(),
+	});
+}));
+
+app.post("/api/workspaces/order", wrap(async (req, res) => {
+	const ids = req.body?.ids;
+	if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) {
+		throw new HttpError(400, "ids must be an array of workspace ids");
+	}
+	if (ids.length !== workspaces.length || new Set(ids).size !== workspaces.length) {
+		throw new HttpError(400, "ids must be a permutation of the current workspaces");
+	}
+	const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
+	const next = [];
+	for (const id of ids) {
+		const workspace = byId.get(id);
+		if (!workspace) throw new HttpError(400, `Unknown workspace: ${id}`);
+		next.push(workspace);
+	}
+	workspaces = next;
+	saveWorkspaces();
+	res.json({ workspaces: await listWorkspaceGroups() });
+}));
+
+app.patch("/api/workspaces/:id", wrap(async (req, res) => {
+	const workspace = findWorkspace(req.params.id);
+	if (!workspace) throw new HttpError(404, "Workspace not found");
+	if (req.body?.title !== undefined && typeof req.body.title !== "string") {
+		throw new HttpError(400, "title must be a string");
+	}
+	const title = typeof req.body?.title === "string" ? req.body.title.trim().slice(0, 120) : "";
+	workspace.title = title || null;
+	workspace.updatedAt = Date.now();
+	saveWorkspaces();
+	res.json({ workspace: workspaceView(workspace), workspaces: await listWorkspaceGroups() });
+}));
+
+app.delete("/api/workspaces/:id", wrap(async (req, res) => {
+	const workspace = findWorkspace(req.params.id);
+	if (!workspace) throw new HttpError(404, "Workspace not found");
+	if (workspaces.length <= 1) throw new HttpError(409, "At least one workspace is required");
+	for (const record of [...sessions.values()]) {
+		if (record.workspaceId === workspace.id) closeRecord(record);
+	}
+	workspaces = workspaces.filter((entry) => entry.id !== workspace.id);
+	saveWorkspaces();
+	res.json({ ok: true, workspaces: await listWorkspaceGroups() });
+}));
+
 app.get("/api/sessions", wrap(async (_req, res) => {
-	res.json({ sessions: await listStoredSessions() });
+	const groups = await listWorkspaceGroups();
+	res.json({
+		sessions: groups.flatMap((workspace) =>
+			workspace.sessions.map((session) => ({ ...session, workspaceId: workspace.id })),
+		),
+	});
 }));
 
 app.post("/api/sessions", wrap(async (req, res) => {
 	const sessionPath = typeof req.body?.sessionPath === "string" ? req.body.sessionPath : undefined;
-	const record = await createSessionRecord({ sessionPath });
+	const workspaceId = typeof req.body?.workspaceId === "string" ? req.body.workspaceId : undefined;
+	const record = await createSessionRecord({ sessionPath, workspaceId });
 	res.json(serializeState(record));
 }));
 
@@ -702,103 +1036,10 @@ app.post("/api/sessions/:key/tree/navigate", wrap(async (req, res) => {
 	res.json({ ...serializeState(record), editorText: result.editorText ?? null });
 }));
 
-app.post("/api/workspace", wrap(async (req, res) => {
-	const requested = typeof req.body?.cwd === "string" ? req.body.cwd.trim() : "";
-	if (!requested) throw new HttpError(400, "cwd is required");
-	const resolved = resolveWorkspacePath(requested);
-	let stat;
-	try {
-		stat = fs.statSync(resolved);
-	} catch {
-		throw new HttpError(400, `Directory not found: ${resolved}`);
-	}
-	if (!stat.isDirectory()) throw new HttpError(400, `Not a directory: ${resolved}`);
-	try {
-		fs.accessSync(resolved, fs.constants.R_OK | fs.constants.X_OK);
-	} catch {
-		throw new HttpError(400, `Directory is not readable: ${resolved}`);
-	}
-
-	const changed = resolved !== CWD;
-	if (changed) {
-		// Open sessions belong to the previous workspace; their files stay on disk.
-		for (const record of [...sessions.values()]) closeRecord(record);
-		CWD = resolved;
-		console.log(`[pi-web] workspace changed to ${CWD}`);
-	}
-
-	const sessionDir = SessionManager.create(CWD).getSessionDir();
-	res.json({
-		cwd: CWD,
-		sessionDir,
-		changed,
-		sessions: await listStoredSessions(),
-	});
-}));
-
-// Directory completion for the workspace picker. The raw (unresolved) path style is echoed back
-// so relative paths and ~ keep working when a suggestion is accepted.
-app.get("/api/workspace/complete", wrap(async (req, res) => {
-	const raw = typeof req.query.path === "string" ? req.query.path : "";
-	const lastSep = Math.max(raw.lastIndexOf("/"), process.platform === "win32" ? raw.lastIndexOf("\\") : -1);
-	let base = raw.slice(0, lastSep + 1);
-	let needle = raw.slice(lastSep + 1);
-	if (raw === "~") {
-		base = "~/";
-		needle = "";
-	}
-
-	const dir = resolveWorkspacePath(base);
-	const payload = { dir, base, prefix: needle, total: 0, commonPrefix: "", entries: [] };
-	let dirents;
-	try {
-		if (!fs.statSync(dir).isDirectory()) throw new Error("not a directory");
-		fs.accessSync(dir, fs.constants.R_OK | fs.constants.X_OK);
-		dirents = fs.readdirSync(dir, { withFileTypes: true });
-	} catch {
-		res.json(payload);
-		return;
-	}
-
-	const showHidden = needle.startsWith(".");
-	const names = [];
-	for (const dirent of dirents) {
-		const name = dirent.name;
-		if (!showHidden && name.startsWith(".")) continue;
-		let isDir = dirent.isDirectory();
-		if (!isDir && dirent.isSymbolicLink()) {
-			try {
-				isDir = fs.statSync(path.join(dir, name)).isDirectory();
-			} catch {
-				isDir = false;
-			}
-		}
-		if (isDir) names.push(name);
-	}
-	names.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
-
-	let matches = names.filter((name) => name.startsWith(needle));
-	if (needle && matches.length === 0) {
-		const lower = needle.toLowerCase();
-		matches = names.filter((name) => name.toLowerCase().startsWith(lower));
-	}
-
-	res.json({
-		dir,
-		base,
-		prefix: needle,
-		total: matches.length,
-		commonPrefix: commonPrefixOf(matches),
-		entries: matches.slice(0, 200).map((name) => ({ name, path: base + name })),
-	});
-}));
-
 app.post("/api/sessions/delete", wrap(async (req, res) => {
 	const sessionPath = typeof req.body?.sessionPath === "string" ? req.body.sessionPath : "";
 	if (!sessionPath) throw new HttpError(400, "sessionPath is required");
-	const stored = await listStoredSessions();
-	const match = stored.find((session) => session.path === sessionPath);
-	if (!match) throw new HttpError(404, "Session not found in this workspace");
+	const { session: match } = await findStoredSession(sessionPath);
 
 	const openRecords = [...sessions.values()].filter((record) => record.session.sessionFile === match.path);
 	if (openRecords.some((record) => record.session.isStreaming)) {
@@ -810,7 +1051,7 @@ app.post("/api/sessions/delete", wrap(async (req, res) => {
 	} catch (error) {
 		throw new HttpError(400, errorMessage(error));
 	}
-	res.json({ ok: true, sessions: await listStoredSessions() });
+	res.json({ ok: true, workspaces: await listWorkspaceGroups() });
 }));
 
 app.get("/api/sessions/:key/export", wrap(async (req, res) => {
@@ -874,7 +1115,8 @@ const server = app.listen(opts.port, opts.host, () => {
 	console.log("");
 	console.log("  π  pi web");
 	console.log(`     ${url}`);
-	console.log(`     workspace: ${CWD}`);
+	console.log(`     workspace: ${findWorkspaceByPath(START_CWD)?.path ?? START_CWD}`);
+	if (workspaces.length > 1) console.log(`     registered workspaces: ${workspaces.length}`);
 	if (opts.host !== "127.0.0.1" && opts.host !== "localhost" && opts.host !== "::1") {
 		console.log("     warning: listening on a non-loopback interface; anyone who can reach this port can use the agent.");
 	}

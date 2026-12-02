@@ -38,19 +38,11 @@ const ui = {
 	treeNote: $("#tree-note"),
 	treeFilter: $("#tree-filter"),
 	treeCount: $("#tree-count"),
-	changeCwd: $("#change-cwd"),
-	workspaceModal: $("#workspace-modal"),
-	workspaceInput: $("#workspace-input"),
-	workspaceSuggest: $("#workspace-suggest"),
-	workspaceNote: $("#workspace-note"),
-	workspaceCurrent: $("#workspace-current"),
-	workspaceSwitch: $("#workspace-switch"),
-	workspaceCancel: $("#workspace-cancel"),
-	workspaceClose: $("#workspace-close"),
 	rename: $("#rename"),
 	newChat: $("#new-chat"),
 	refreshSessions: $("#refresh-sessions"),
-	sessionList: $("#session-list"),
+	addWorkspace: $("#add-workspace"),
+	workspaceList: $("#workspace-list"),
 	input: $("#input"),
 	send: $("#send"),
 	stop: $("#stop"),
@@ -96,7 +88,10 @@ const state = {
 	key: null,
 	cwd: "",
 	models: [],
+	workspaces: [],
 	sessions: [],
+	activeWorkspaceId: null,
+	collapsedWorkspaces: loadCollapsedWorkspaces(),
 	snapshot: null,
 	messages: [],
 	streaming: null,
@@ -125,6 +120,57 @@ const state = {
 	sending: false,
 	toolTimers: new Map(),
 };
+
+const COLLAPSED_WORKSPACES_KEY = "piweb.collapsedWorkspaces";
+
+function loadCollapsedWorkspaces() {
+	try {
+		const saved = JSON.parse(localStorage.getItem(COLLAPSED_WORKSPACES_KEY) ?? "[]");
+		return new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []);
+	} catch {
+		return new Set();
+	}
+}
+
+function saveCollapsedWorkspaces() {
+	try {
+		localStorage.setItem(COLLAPSED_WORKSPACES_KEY, JSON.stringify([...state.collapsedWorkspaces]));
+	} catch {
+		// Private browsing or a full quota: collapsing still works for this page.
+	}
+}
+
+function workspaceById(id) {
+	return state.workspaces.find((workspace) => workspace.id === id) ?? null;
+}
+
+function setWorkspaceCollapsed(id, collapsed) {
+	if (collapsed) state.collapsedWorkspaces.add(id);
+	else state.collapsedWorkspaces.delete(id);
+	saveCollapsedWorkspaces();
+}
+
+function expandWorkspace(id) {
+	if (id && state.collapsedWorkspaces.delete(id)) saveCollapsedWorkspaces();
+}
+
+/** Adopt a workspace tree from the server and rebuild the flat session lookup. */
+function applyWorkspaces(list) {
+	state.workspaces = Array.isArray(list) ? list : [];
+	state.sessions = state.workspaces.flatMap((workspace) =>
+		workspace.sessions.map((session) => ({ ...session, workspaceId: workspace.id })),
+	);
+	const snapshotWorkspace = state.snapshot?.workspaceId;
+	if (snapshotWorkspace && workspaceById(snapshotWorkspace)) state.activeWorkspaceId = snapshotWorkspace;
+	else if (!state.activeWorkspaceId || !workspaceById(state.activeWorkspaceId)) {
+		state.activeWorkspaceId = state.workspaces[0]?.id ?? null;
+	}
+	renderWorkspaces();
+}
+
+function currentWorkspaceId() {
+	return state.snapshot?.workspaceId ?? state.activeWorkspaceId ?? state.workspaces[0]?.id ?? null;
+}
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -1546,6 +1592,10 @@ function applySnapshot(snapshot) {
 	state.snapshot = snapshot;
 	state.key = snapshot.key;
 	state.cwd = snapshot.cwd;
+	if (snapshot.workspaceId) {
+		state.activeWorkspaceId = snapshot.workspaceId;
+		expandWorkspace(snapshot.workspaceId);
+	}
 	state.messages = reuseMessages(
 		state.messages,
 		Array.isArray(snapshot.messages) ? snapshot.messages : [],
@@ -1585,6 +1635,7 @@ function applySnapshot(snapshot) {
 	ui.emptyCwd.textContent = snapshot.cwd;
 	ui.cwd.textContent = snapshot.cwd;
 	ui.cwd.title = snapshot.cwd;
+	renderWorkspaces();
 	updateTitle();
 	updateModelControls();
 	renderStats();
@@ -1812,7 +1863,7 @@ function scheduleStateRefresh() {
 
 function scheduleSessionRefresh() {
 	clearTimeout(state.sessionRefreshTimer);
-	state.sessionRefreshTimer = setTimeout(() => refreshSessions(), 800);
+	state.sessionRefreshTimer = setTimeout(() => refreshWorkspaces(), 800);
 }
 
 async function refreshState() {
@@ -1831,50 +1882,116 @@ async function refreshState() {
 // Sessions
 // ---------------------------------------------------------------------------
 
-function renderSessions() {
-	if (state.sessions.length === 0) {
-		ui.sessionList.replaceChildren(el("div", "session-empty", "No saved sessions yet"));
-		return;
-	}
-	const activePath = state.snapshot?.sessionFile;
-	const nodes = state.sessions.map((session) => {
-		const title = session.name || session.firstMessage || "Untitled session";
-		const item = el("div", "session-item");
-		item.dataset.path = session.path;
-		if (activePath && session.path === activePath) item.classList.add("active");
-
-		const open = el("button", "session-open");
-		open.type = "button";
-		open.dataset.path = session.path;
-		open.title = title;
-		open.appendChild(el("span", "session-title", title));
-		const meta = el("span", "session-meta");
-		meta.appendChild(el("span", "", timeAgo(session.modified)));
-		meta.appendChild(el("span", "", `${session.messageCount} msg`));
-		open.appendChild(meta);
-
-		const remove = el("button", "session-delete", "✕");
-		remove.type = "button";
-		remove.title = "Delete session";
-		remove.setAttribute("aria-label", `Delete session: ${title}`);
-
-		item.append(open, remove);
-		return item;
-	});
-	ui.sessionList.replaceChildren(...nodes);
+function workspaceAction(className, iconName, label, workspaceId, action) {
+	const button = el("button", `workspace-action ${className}`);
+	button.type = "button";
+	button.title = label;
+	button.setAttribute("aria-label", label);
+	button.dataset.workspaceId = workspaceId;
+	button.dataset.workspaceAction = action;
+	button.innerHTML = icon(iconName);
+	return button;
 }
 
-async function refreshSessions(sessions) {
+function sessionRow(session, workspace, activePath) {
+	const title = session.name || session.firstMessage || "Untitled session";
+	const item = el("div", "session-item");
+	item.dataset.path = session.path;
+	item.dataset.workspaceId = workspace.id;
+	if (activePath && session.path === activePath) item.classList.add("active");
+
+	const open = el("button", "session-open");
+	open.type = "button";
+	open.dataset.path = session.path;
+	open.title = title;
+	open.appendChild(el("span", "session-title", title));
+	const meta = el("span", "session-meta");
+	meta.appendChild(el("span", "", timeAgo(session.modified)));
+	meta.appendChild(el("span", "", `${session.messageCount} msg`));
+	open.appendChild(meta);
+
+	const remove = el("button", "session-delete", "✕");
+	remove.type = "button";
+	remove.title = "Delete session";
+	remove.setAttribute("aria-label", `Delete session: ${title}`);
+
+	item.append(open, remove);
+	return item;
+}
+
+function renderWorkspaces() {
+	if (state.workspaces.length === 0) {
+		ui.workspaceList.replaceChildren(el("div", "session-empty", "No workspaces yet. Add a folder to begin."));
+		return;
+	}
+
+	const activePath = state.snapshot?.sessionFile;
+	const activeWorkspace = currentWorkspaceId();
+	const nodes = state.workspaces.map((workspace) => {
+		const collapsed = state.collapsedWorkspaces.has(workspace.id);
+		const group = el("div", "workspace-group");
+		group.dataset.workspaceId = workspace.id;
+		if (workspace.id === activeWorkspace) group.classList.add("active");
+		if (collapsed) group.classList.add("collapsed");
+		if (workspace.missing) group.classList.add("missing");
+
+		const head = el("div", "workspace-head");
+		head.title = workspace.path;
+
+		const toggle = el("button", "workspace-toggle");
+		toggle.type = "button";
+		toggle.dataset.workspaceToggle = workspace.id;
+		toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+		toggle.setAttribute("aria-label", `${collapsed ? "Expand" : "Collapse"} ${workspace.title}`);
+		toggle.innerHTML = icon("chevron");
+
+		const folder = el("span", "workspace-folder");
+		folder.innerHTML = icon("folder");
+
+		const name = el("button", "workspace-name");
+		name.type = "button";
+		name.dataset.workspaceOpen = workspace.id;
+		name.title = workspace.path;
+		name.appendChild(el("span", "workspace-title", workspace.title));
+
+		const count = el("span", "workspace-count", workspace.missing ? "missing" : String(workspace.sessions.length));
+
+		const actions = el("div", "workspace-actions");
+		actions.append(
+			workspaceAction("workspace-new", "plus", `New session in ${workspace.title}`, workspace.id, "new"),
+			workspaceAction("workspace-rename", "pencil", `Rename ${workspace.title}`, workspace.id, "rename"),
+			workspaceAction("workspace-delete", "x", `Remove ${workspace.title}`, workspace.id, "delete"),
+		);
+
+		head.append(toggle, folder, name, count, actions);
+
+		const sessionList = el("div", "workspace-sessions");
+		if (!collapsed) {
+			if (workspace.missing) {
+				sessionList.appendChild(el("div", "workspace-empty", "Folder not found"));
+			} else if (workspace.sessions.length === 0) {
+				sessionList.appendChild(el("div", "workspace-empty", "No sessions yet"));
+			} else {
+				sessionList.append(...workspace.sessions.map((session) => sessionRow(session, workspace, activePath)));
+			}
+		}
+
+		group.append(head, sessionList);
+		return group;
+	});
+	ui.workspaceList.replaceChildren(...nodes);
+}
+
+async function refreshWorkspaces(list) {
 	try {
-		const list = sessions ?? (await api("/api/sessions")).sessions;
-		state.sessions = list;
-		renderSessions();
+		const groups = list ?? (await api("/api/workspaces")).workspaces;
+		applyWorkspaces(groups);
 	} catch (error) {
 		void error;
 	}
 }
 
-async function openSession({ sessionPath } = {}, { quiet = false } = {}) {
+async function openSession({ sessionPath, workspaceId } = {}, { quiet = false } = {}) {
 	closeTree();
 	state.sending = false;
 	state.busy = false;
@@ -1889,13 +2006,14 @@ async function openSession({ sessionPath } = {}, { quiet = false } = {}) {
 	state.banner = null;
 	closeEvents();
 	try {
-		const snapshot = await api("/api/sessions", { method: "POST", body: sessionPath ? { sessionPath } : {} });
+		const body = sessionPath ? { sessionPath } : workspaceId ? { workspaceId } : {};
+		const snapshot = await api("/api/sessions", { method: "POST", body });
 		localStorage.setItem("piweb.key", snapshot.key);
 		applySnapshot(snapshot);
 		connectEvents();
 		ui.input.focus();
 		if (window.innerWidth <= 860) closeSidebar();
-		await refreshSessions();
+		await refreshWorkspaces();
 		return true;
 	} catch (error) {
 		if (!quiet) toast(error.message);
@@ -1958,13 +2076,13 @@ function scheduleReconnect() {
 				// another tab. Resync against the current workspace and start fresh.
 				try {
 					const bootInfo = await api("/api/bootstrap");
-					state.cwd = bootInfo.cwd;
-					ui.cwd.textContent = bootInfo.cwd;
-					ui.cwd.title = bootInfo.cwd;
-					ui.emptyCwd.textContent = bootInfo.cwd;
-					state.sessions = bootInfo.sessions ?? [];
-					renderSessions();
-					await openSession({});
+					applyWorkspaces(bootInfo.workspaces ?? []);
+					const active = workspaceById(state.activeWorkspaceId);
+					state.cwd = active?.path ?? bootInfo.cwd;
+					ui.cwd.textContent = state.cwd;
+					ui.cwd.title = state.cwd;
+					ui.emptyCwd.textContent = state.cwd;
+					await openSession({ workspaceId: state.activeWorkspaceId });
 				} catch (resyncError) {
 					toast(resyncError.message);
 				}
@@ -2223,7 +2341,7 @@ async function cloneSession() {
 	try {
 		const snapshot = await api(`/api/sessions/${state.key}/clone`, { method: "POST" });
 		applySnapshot(snapshot);
-		await refreshSessions();
+		await refreshWorkspaces();
 		toast("Session cloned into a new file");
 	} catch (error) {
 		toast(error.message);
@@ -2311,11 +2429,10 @@ async function deleteSession(sessionPath) {
 	if (!window.confirm(`Delete session?\n\n${label}\n\nThe session file will be removed from disk.`)) return;
 	try {
 		if (state.snapshot?.sessionFile === sessionPath) {
-			await openSession({});
+			await openSession({ workspaceId: session?.workspaceId ?? currentWorkspaceId() });
 		}
 		const data = await api("/api/sessions/delete", { method: "POST", body: { sessionPath } });
-		state.sessions = data.sessions ?? [];
-		renderSessions();
+		applyWorkspaces(data.workspaces ?? []);
 		toast("Session deleted");
 	} catch (error) {
 		toast(error.message);
@@ -2326,215 +2443,78 @@ async function deleteSession(sessionPath) {
 // Workspace
 // ---------------------------------------------------------------------------
 
-const workspaceCompletion = {
-	timer: null,
-	token: 0,
-	value: null,
-	base: "",
-	prefix: "",
-	commonPrefix: "",
-	entries: [],
-	index: -1,
-};
+let pickingWorkspace = false;
 
-function resetWorkspaceSuggestions() {
-	clearTimeout(workspaceCompletion.timer);
-	workspaceCompletion.timer = null;
-	workspaceCompletion.token += 1;
-	workspaceCompletion.value = null;
-	workspaceCompletion.base = "";
-	workspaceCompletion.prefix = "";
-	workspaceCompletion.commonPrefix = "";
-	workspaceCompletion.entries = [];
-	workspaceCompletion.index = -1;
-	renderWorkspaceSuggestions();
-}
-
-function renderWorkspaceSuggestions() {
-	const entries = workspaceCompletion.entries;
-	const open = entries.length > 0;
-	ui.workspaceInput.setAttribute("aria-expanded", open ? "true" : "false");
-	if (!open) {
-		ui.workspaceSuggest.replaceChildren();
-		ui.workspaceSuggest.classList.add("hidden");
-		return;
-	}
-	const nodes = entries.slice(0, 80).map((entry, index) => {
-		const item = document.createElement("div");
-		item.className = `path-suggest-item${index === workspaceCompletion.index ? " active" : ""}`;
-		item.dataset.index = String(index);
-		item.setAttribute("role", "option");
-		item.setAttribute("aria-selected", index === workspaceCompletion.index ? "true" : "false");
-		item.innerHTML = icon("folder");
-		const name = document.createElement("span");
-		name.className = "name";
-		name.textContent = entry.name;
-		item.append(name);
-		return item;
-	});
-	ui.workspaceSuggest.replaceChildren(...nodes);
-	ui.workspaceSuggest.classList.remove("hidden");
-	ui.workspaceSuggest.querySelector(".path-suggest-item.active")?.scrollIntoView({ block: "nearest" });
-}
-
-async function loadWorkspaceSuggestions() {
-	const value = ui.workspaceInput.value;
-	const token = ++workspaceCompletion.token;
-	let data;
+async function pickWorkspace() {
+	if (pickingWorkspace) return;
+	pickingWorkspace = true;
+	ui.addWorkspace.disabled = true;
 	try {
-		data = await api(`/api/workspace/complete?path=${encodeURIComponent(value)}`);
-	} catch {
-		if (token !== workspaceCompletion.token) return null;
-		workspaceCompletion.entries = [];
-		workspaceCompletion.index = -1;
-		renderWorkspaceSuggestions();
-		return null;
-	}
-	if (token !== workspaceCompletion.token) return null;
-	// The input lost focus while the request was in flight; drop the result.
-	if (document.activeElement !== ui.workspaceInput) return null;
-	// Keep the highlighted row when the value did not change (e.g. pressing Tab again).
-	const sameValue = workspaceCompletion.value === value;
-	workspaceCompletion.value = value;
-	workspaceCompletion.base = typeof data?.base === "string" ? data.base : "";
-	workspaceCompletion.prefix = typeof data?.prefix === "string" ? data.prefix : "";
-	workspaceCompletion.commonPrefix = typeof data?.commonPrefix === "string" ? data.commonPrefix : "";
-	workspaceCompletion.entries = Array.isArray(data?.entries) ? data.entries.slice(0, 80) : [];
-	workspaceCompletion.index =
-		sameValue && workspaceCompletion.index < workspaceCompletion.entries.length
-			? workspaceCompletion.index
-			: -1;
-	renderWorkspaceSuggestions();
-	return data;
-}
-
-function scheduleWorkspaceSuggestions() {
-	clearTimeout(workspaceCompletion.timer);
-	workspaceCompletion.timer = setTimeout(() => {
-		workspaceCompletion.timer = null;
-		if (!ui.workspaceModal.classList.contains("hidden")) loadWorkspaceSuggestions();
-	}, 150);
-}
-
-function selectWorkspaceSuggestion(index) {
-	const count = workspaceCompletion.entries.length;
-	if (count === 0) return;
-	workspaceCompletion.index = index < 0 ? 0 : index % count;
-	renderWorkspaceSuggestions();
-}
-
-function moveWorkspaceSuggestion(delta) {
-	const count = workspaceCompletion.entries.length;
-	if (count === 0) return;
-	const current = workspaceCompletion.index;
-	selectWorkspaceSuggestion(
-		current < 0 ? (delta > 0 ? 0 : count - 1) : (current + delta + count) % count,
-	);
-}
-
-function caretToEnd() {
-	const length = ui.workspaceInput.value.length;
-	ui.workspaceInput.setSelectionRange(length, length);
-}
-
-async function acceptWorkspaceSuggestion(entry) {
-	ui.workspaceInput.value = `${entry.path}/`;
-	caretToEnd();
-	workspaceCompletion.index = -1;
-	await loadWorkspaceSuggestions();
-}
-
-async function completeWorkspacePath() {
-	const data = await loadWorkspaceSuggestions();
-	if (!data) return;
-	const entries = workspaceCompletion.entries;
-	if (entries.length === 0) return;
-	// Once something is highlighted, Tab keeps cycling through the matches instead of accepting.
-	// Enter (or a click) opens the highlighted directory.
-	if (workspaceCompletion.index >= 0) {
-		moveWorkspaceSuggestion(1);
-		return;
-	}
-	if (entries.length === 1) {
-		await acceptWorkspaceSuggestion(entries[0]);
-		return;
-	}
-	const common = workspaceCompletion.commonPrefix;
-	if (common.length > workspaceCompletion.prefix.length) {
-		ui.workspaceInput.value = workspaceCompletion.base + common;
-		caretToEnd();
-		await loadWorkspaceSuggestions();
-	}
-	// Highlight the first match; the next Tab moves to the next one.
-	selectWorkspaceSuggestion(0);
-}
-
-async function previousWorkspaceSuggestion() {
-	if (workspaceCompletion.entries.length === 0) {
-		await loadWorkspaceSuggestions();
-		if (workspaceCompletion.entries.length === 0) return;
-		workspaceCompletion.index = 0;
-	}
-	moveWorkspaceSuggestion(-1);
-}
-
-function openWorkspace() {
-	resetWorkspaceSuggestions();
-	ui.workspaceInput.value = state.cwd ?? "";
-	ui.workspaceNote.textContent =
-		"Relative paths resolve from the current workspace; ~ is expanded. Tab cycles directory matches; Enter opens.";
-	ui.workspaceCurrent.textContent = state.cwd ?? "";
-	ui.workspaceModal.classList.remove("hidden");
-	ui.workspaceInput.focus();
-	ui.workspaceInput.select();
-}
-
-function closeWorkspace() {
-	resetWorkspaceSuggestions();
-	ui.workspaceModal.classList.add("hidden");
-}
-
-async function switchWorkspace() {
-	const cwd = ui.workspaceInput.value.trim();
-	if (!cwd) {
-		ui.workspaceNote.textContent = "Enter a directory path.";
-		return;
-	}
-	ui.workspaceSwitch.disabled = true;
-	let switched = false;
-	try {
-		closeEvents();
-		const data = await api("/api/workspace", { method: "POST", body: { cwd } });
-		switched = true;
-		closeWorkspace();
-		if (!data.changed) {
-			state.sessions = data.sessions ?? [];
-			renderSessions();
-			toast(`Already in ${data.cwd}`);
-			connectEvents();
-			return;
-		}
-		closeTree();
-		state.cwd = data.cwd;
-		state.sessions = data.sessions ?? [];
-		state.snapshot = null;
-		state.key = null;
-		state.messages = [];
-		state.historyNodes = new WeakMap();
-		state.historyRendered = false;
-		ui.cwd.textContent = data.cwd;
-		ui.cwd.title = data.cwd;
-		ui.emptyCwd.textContent = data.cwd;
-		renderSessions();
-		toast(`Workspace: ${data.cwd}`);
-		await openSession({});
+		const data = await api("/api/workspaces/pick", {
+			method: "POST",
+			body: { base: state.cwd || undefined },
+		});
+		if (data.cancelled) return;
+		applyWorkspaces(data.workspaces ?? []);
+		state.activeWorkspaceId = data.workspace.id;
+		expandWorkspace(data.workspace.id);
+		toast(data.created ? `Added workspace: ${data.workspace.title}` : `Workspace already added: ${data.workspace.title}`);
+		await openSession({ workspaceId: data.workspace.id });
 	} catch (error) {
-		ui.workspaceNote.textContent = error.message;
 		toast(error.message);
-		if (!switched) connectEvents();
 	} finally {
-		ui.workspaceSwitch.disabled = false;
+		pickingWorkspace = false;
+		ui.addWorkspace.disabled = false;
 	}
+}
+
+async function newSessionInWorkspace(workspaceId) {
+	expandWorkspace(workspaceId);
+	state.activeWorkspaceId = workspaceId;
+	await openSession({ workspaceId });
+}
+
+async function renameWorkspace(workspaceId) {
+	const workspace = workspaceById(workspaceId);
+	if (!workspace) return;
+	const title = window.prompt("Workspace name", workspace.title);
+	if (title === null) return;
+	try {
+		const data = await api(`/api/workspaces/${encodeURIComponent(workspaceId)}`, {
+			method: "PATCH",
+			body: { title: title.trim() },
+		});
+		applyWorkspaces(data.workspaces ?? []);
+		toast(title.trim() ? "Workspace renamed" : "Workspace name reset");
+	} catch (error) {
+		toast(error.message);
+	}
+}
+
+async function deleteWorkspace(workspaceId) {
+	const workspace = workspaceById(workspaceId);
+	if (!workspace) return;
+	const label = `${workspace.title}\n${workspace.path}`;
+	if (!window.confirm(`Remove workspace?\n\n${label}\n\nSession files stay on disk; only the workspace is removed from the sidebar.`)) {
+		return;
+	}
+	try {
+		const wasActive = state.snapshot?.workspaceId === workspaceId;
+		const data = await api(`/api/workspaces/${encodeURIComponent(workspaceId)}`, { method: "DELETE" });
+		applyWorkspaces(data.workspaces ?? []);
+		if (wasActive) {
+			const fallback = state.workspaces[0];
+			if (fallback) await openSession({ workspaceId: fallback.id });
+		}
+		toast("Workspace removed");
+	} catch (error) {
+		toast(error.message);
+	}
+}
+
+function toggleWorkspace(workspaceId) {
+	setWorkspaceCollapsed(workspaceId, !state.collapsedWorkspaces.has(workspaceId));
+	renderWorkspaces();
 }
 
 async function navigateTree(entryId) {
@@ -2555,7 +2535,7 @@ async function navigateTree(entryId) {
 			updateBusyControls();
 		}
 		toast("Moved to the selected point");
-		refreshSessions();
+		refreshWorkspaces();
 	} catch (error) {
 		ui.treeNote.textContent = error.message;
 		toast(error.message);
@@ -2582,8 +2562,9 @@ function wire() {
 	ui.send.addEventListener("click", () => send());
 	ui.stop.addEventListener("click", () => stop());
 	ui.scrollBottom?.addEventListener("click", () => scrollToBottom());
-	ui.newChat.addEventListener("click", () => openSession({}));
-	ui.refreshSessions.addEventListener("click", () => refreshSessions());
+	ui.newChat.addEventListener("click", () => openSession({ workspaceId: currentWorkspaceId() }));
+	ui.refreshSessions.addEventListener("click", () => refreshWorkspaces());
+	ui.addWorkspace.addEventListener("click", pickWorkspace);
 	ui.rename.addEventListener("click", () => onRename());
 	ui.exportBtn.addEventListener("click", onExport);
 	ui.compact.addEventListener("click", onCompact);
@@ -2652,18 +2633,39 @@ function wire() {
 		if (files.length > 0) addFiles(files);
 	});
 
-	ui.sessionList.addEventListener("click", (event) => {
+	ui.workspaceList.addEventListener("click", (event) => {
+		const action = event.target.closest("[data-workspace-action]");
+		if (action) {
+			event.preventDefault();
+			const workspaceId = action.dataset.workspaceId;
+			if (action.dataset.workspaceAction === "new") newSessionInWorkspace(workspaceId);
+			else if (action.dataset.workspaceAction === "rename") renameWorkspace(workspaceId);
+			else if (action.dataset.workspaceAction === "delete") deleteWorkspace(workspaceId);
+			return;
+		}
+
 		const item = event.target.closest(".session-item");
-		if (!item) return;
-		if (event.target.closest(".session-delete")) {
-			deleteSession(item.dataset.path);
+		if (item) {
+			if (event.target.closest(".session-delete")) {
+				deleteSession(item.dataset.path);
+				return;
+			}
+			if (item.classList.contains("active")) {
+				if (window.innerWidth <= 860) closeSidebar();
+				return;
+			}
+			openSession({ sessionPath: item.dataset.path });
 			return;
 		}
-		if (item.classList.contains("active")) {
-			if (window.innerWidth <= 860) closeSidebar();
+
+		const toggle = event.target.closest("[data-workspace-toggle]");
+		if (toggle) {
+			toggleWorkspace(toggle.dataset.workspaceToggle);
 			return;
 		}
-		openSession({ sessionPath: item.dataset.path });
+
+		const name = event.target.closest("[data-workspace-open]");
+		if (name) toggleWorkspace(name.dataset.workspaceOpen);
 	});
 
 	ui.empty.addEventListener("click", (event) => {
@@ -2679,65 +2681,6 @@ function wire() {
 		const distance = ui.messages.scrollHeight - ui.messages.scrollTop - ui.messages.clientHeight;
 		state.autoScroll = distance < 120;
 		updateScrollButton();
-	});
-
-	ui.changeCwd.addEventListener("click", openWorkspace);
-	ui.workspaceClose.addEventListener("click", closeWorkspace);
-	ui.workspaceCancel.addEventListener("click", closeWorkspace);
-	ui.workspaceSwitch.addEventListener("click", switchWorkspace);
-	ui.workspaceModal.addEventListener("click", (event) => {
-		if (event.target.closest("[data-close-workspace]")) closeWorkspace();
-	});
-	ui.workspaceInput.addEventListener("input", () => {
-		workspaceCompletion.index = -1;
-		scheduleWorkspaceSuggestions();
-	});
-	ui.workspaceInput.addEventListener("blur", () => {
-		workspaceCompletion.index = -1;
-		workspaceCompletion.entries = [];
-		renderWorkspaceSuggestions();
-	});
-	ui.workspaceInput.addEventListener("keydown", (event) => {
-		if (event.isComposing) return;
-		const open = workspaceCompletion.entries.length > 0;
-		if (event.key === "Tab") {
-			event.preventDefault();
-			if (event.shiftKey) previousWorkspaceSuggestion();
-			else completeWorkspacePath();
-			return;
-		}
-		if (open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-			event.preventDefault();
-			moveWorkspaceSuggestion(event.key === "ArrowDown" ? 1 : -1);
-			return;
-		}
-		if (event.key === "Escape" && open) {
-			event.preventDefault();
-			event.stopPropagation();
-			workspaceCompletion.index = -1;
-			workspaceCompletion.entries = [];
-			renderWorkspaceSuggestions();
-			return;
-		}
-		if (event.key === "Enter") {
-			event.preventDefault();
-			const highlighted =
-				open && workspaceCompletion.index >= 0
-					? workspaceCompletion.entries[workspaceCompletion.index]
-					: null;
-			if (highlighted) acceptWorkspaceSuggestion(highlighted);
-			else switchWorkspace();
-		}
-	});
-	ui.workspaceSuggest.addEventListener("mousedown", (event) => {
-		// Keep focus in the input so picking a suggestion does not close the list first.
-		if (event.target.closest(".path-suggest-item")) event.preventDefault();
-	});
-	ui.workspaceSuggest.addEventListener("click", (event) => {
-		const item = event.target.closest(".path-suggest-item");
-		if (!item) return;
-		const entry = workspaceCompletion.entries[Number(item.dataset.index)];
-		if (entry) acceptWorkspaceSuggestion(entry);
 	});
 
 	$("#toggle-sidebar").addEventListener("click", openSidebar);
@@ -2785,11 +2728,6 @@ function wire() {
 	});
 
 	document.addEventListener("keydown", (event) => {
-		if (event.key === "Escape" && !ui.workspaceModal.classList.contains("hidden")) {
-			event.preventDefault();
-			closeWorkspace();
-			return;
-		}
 		if (event.key === "Escape" && !ui.treeModal.classList.contains("hidden")) {
 			event.preventDefault();
 			closeTree();
@@ -2820,15 +2758,17 @@ async function boot() {
 	try {
 		const bootInfo = await api("/api/bootstrap");
 		state.models = bootInfo.models ?? [];
-		state.cwd = bootInfo.cwd;
-		ui.cwd.textContent = bootInfo.cwd;
-		ui.cwd.title = bootInfo.cwd;
-		ui.emptyCwd.textContent = bootInfo.cwd;
+		applyWorkspaces(bootInfo.workspaces ?? []);
+		const startupWorkspace = state.workspaces.find((workspace) => workspace.path === bootInfo.cwd);
+		if (startupWorkspace) state.activeWorkspaceId = startupWorkspace.id;
+		const active = workspaceById(state.activeWorkspaceId);
+		state.cwd = active?.path ?? bootInfo.cwd;
+		ui.cwd.textContent = state.cwd;
+		ui.cwd.title = state.cwd;
+		ui.emptyCwd.textContent = state.cwd;
 		ui.version.textContent = `pi ${bootInfo.version}`;
 		if (bootInfo.modelsError) toast(`Could not list models: ${bootInfo.modelsError}`, 8000);
 		fillModelOptions();
-		state.sessions = bootInfo.sessions ?? [];
-		renderSessions();
 
 		const savedKey = localStorage.getItem("piweb.key");
 		if (savedKey) {
@@ -2843,7 +2783,7 @@ async function boot() {
 			}
 		}
 		// Start fresh by default; stored sessions are one click away in the sidebar.
-		await openSession({});
+		await openSession({ workspaceId: state.activeWorkspaceId });
 	} catch (error) {
 		ui.emptyCwd.textContent = "unavailable";
 		toast(`Could not connect to the pi web server: ${error.message}`, 15000);

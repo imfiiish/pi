@@ -8,8 +8,8 @@ A local web UI for the [Pi coding agent](https://pi.dev). Built on the `@earendi
 
 - **Streaming chat**: text, reasoning, tool calls, and tool results render live, with Markdown, code blocks, and copy buttons.
 - **Tool visualization**: `read` / `write` / `edit` / `bash` / `grep` / `find` / `ls` and other tools appear as cards with collapsible results; `edit` shows a colorized diff, `bash` shows the command and output.
-- **Session management**: the sidebar lists past sessions for the current workspace; create, switch, rename, or delete them (deleting removes the `.jsonl` file on disk). Sessions persist in Pi's default `~/.pi/agent/sessions` and can be resumed from the CLI.
-- **Workspace switching**: use the folder icon at the bottom of the sidebar to change workspace (relative paths and `~` are supported; `Tab` completes directory names and cycles through candidates, arrow keys select, and `Enter` confirms). Switching closes open sessions and lists history for the new directory.
+- **Session management**: the sidebar groups history by workspace; create, switch, rename, or delete sessions (deleting removes the `.jsonl` file on disk). Sessions persist in Pi's default `~/.pi/agent/sessions` and can be resumed from the CLI.
+- **Workspaces**: register any number of directories, each with its own session history, and switch between them without restarting. Workspaces can be collapsed, renamed, removed, and opened from the sidebar. The folder icon in the Workspaces header opens the host's native folder chooser (zenity/kdialog on Linux, the standard dialog on macOS/Windows). The registry is stored in `~/.pi/pilot/workspaces.json`.
 - **Clone**: copy the current branch into a new session file and continue there, leaving the original untouched.
 - **Tree**: shows the whole session tree as a list (user/assistant/tool/compaction/branch summaries, etc.); search and jump to any node to continue, optionally having the model summarize abandoned branches.
 - **Models and thinking levels**: dropdowns for available models and thinking levels (`off` / `low` / `high` / `max`, depending on model capabilities).
@@ -31,7 +31,7 @@ npm start
 Then open <http://127.0.0.1:3141/>.
 
 ```bash
-# Specify workspace and port
+# Specify the initial workspace and port
 npm start -- --cwd /path/to/project --port 8080
 
 # Open the browser automatically
@@ -42,7 +42,7 @@ npm start -- --open
 | --- | --- |
 | `-p, --port <port>` | Port to listen on, default `3141` |
 | `--host <host>` | Address to bind, default `127.0.0.1` |
-| `-C, --cwd <dir>` | Pi workspace, default current directory |
+| `-C, --cwd <dir>` | Initial workspace, default current directory |
 | `--open` | Open in the system browser |
 
 During development, use `npm run dev` (`node --watch`); refresh the browser after changing frontend files.
@@ -60,7 +60,7 @@ Copy it anywhere and start it from any directory:
 
 ```bash
 cd ~/some/project
-pilot                 # listens on 3141 by default, uses the current directory as workspace
+pilot                 # listens on 3141 by default, starts in the current directory
 pilot -p 8080 --open
 ```
 
@@ -76,6 +76,7 @@ Browser ── HTTP/SSE ──> server.mjs ── pi SDK ──> models / tools 
 
 - `server.mjs` uses the SDK's `createAgentSession()` to create an `AgentSession` for every open session and subscribes to `AgentSessionEvent`.
 - The browser receives events over SSE via `GET /api/sessions/:key/events`; `POST /api/sessions/:key/prompt` sends messages, while `/abort`, `/compact`, `/model`, and `/thinking` control the run.
+- Workspaces are kept in a small JSON registry (`~/.pi/pilot/workspaces.json`, override with `PILOT_WORKSPACES_FILE`). `GET/POST /api/workspaces` lists, registers, and manages them; `POST /api/workspaces/pick` opens the native folder chooser and registers the selected directory. Every workspace is listed with its own `SessionManager.list(workspacePath)` result, and `POST /api/sessions` accepts a `workspaceId` so a new `AgentSession` starts in that directory.
 - Cloning uses `SessionManager.createBranchedSession()` to create a new file and then rebuilds the `AgentSession`; the session tree is rendered from `SessionManager.getTree()`, and navigation uses `AgentSession.navigateTree()` (moving the leaf within the same file).
 - Sessions are loaded on demand and released from memory after 10 minutes without a client (the file stays on disk and can be reopened from the sidebar).
 - The frontend is build-free native ES modules: `marked` renders Markdown, `DOMPurify` sanitizes HTML, `highlight.js` (in `public/vendor/`) provides syntax highlighting, and `express` serves the two ESM files from `node_modules`.
@@ -98,7 +99,10 @@ public/style.css    styles
 
 ## Known limitations
 
-- Serves only the single workspace specified at startup; switching projects requires a restart (on a different port).
+- Each browser tab drives one open session at a time. Opening a session from another workspace switches the visible conversation, but the previous session stays open on the server until it has been idle for 10 minutes.
+- Workspace rows are ordered by registration. Drag-to-reorder and session search are not implemented.
+- Removing a workspace only removes it from the sidebar; its session files remain on disk but are no longer listed until the directory is added again.
+- The add-workspace button uses a native OS folder chooser on the machine running the server, not in the browser. Linux hosts need `zenity` or `kdialog` installed; remote deployments cannot browse the viewer's local filesystem.
 - Interactive extension UI (`ctx.ui.select/confirm/input`) has no web equivalent; extension commands that depend on dialogs may not work. Regular tools, skills, prompt templates, and most extensions still work.
 - Image attachments depend on the model's vision capabilities.
 
