@@ -28,7 +28,7 @@ npm install
 npm start
 ```
 
-Then open <http://127.0.0.1:3141/>.
+Then open <http://localhost:3141/>.
 
 ```bash
 # Specify the initial workspace and port
@@ -41,7 +41,7 @@ npm start -- --open
 | Option | Description |
 | --- | --- |
 | `-p, --port <port>` | Port to listen on, default `3141` |
-| `--host <host>` | Address to bind, default `127.0.0.1` |
+| `--host <host>` | Address to bind, default `0.0.0.0` |
 | `-C, --cwd <dir>` | Initial workspace, default current directory |
 | `--open` | Open in the system browser |
 
@@ -93,7 +93,7 @@ public/style.css    styles
 
 ## Security
 
-- By default it listens only on `127.0.0.1` and has no authentication. **Do not** expose it with `--host 0.0.0.0` on an untrusted network—anyone who can reach the page can make the agent read/write files and run commands on your machine.
+- By default it listens on all interfaces (`0.0.0.0`) and has no authentication. Anyone who can reach the port can make the agent read/write files and run commands on your machine. To restrict it to this machine, start it with `--host 127.0.0.1`, and avoid exposing it on an untrusted network.
 - Page content is sanitized with DOMPurify and protected by a CSP to prevent script injection from model output.
 - Do not open the same session file for writing in both the Pi CLI and the web UI at the same time. The web UI creates new sessions by default and opens historical sessions on demand; wait for a CLI session to finish before continuing it in the web UI.
 

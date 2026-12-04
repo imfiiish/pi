@@ -27,7 +27,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
-	const opts = { port: 3141, host: "127.0.0.1", cwd: process.cwd(), open: false };
+	const opts = { port: 3141, host: "0.0.0.0", cwd: process.cwd(), open: false };
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		const next = () => {
@@ -58,7 +58,7 @@ Usage: pilot [options]          (or: npm start -- [options])
 
 Options:
   -p, --port <port>   Port to listen on (default: 3141)
-      --host <host>   Host/interface to bind (default: 127.0.0.1)
+      --host <host>   Host/interface to bind (default: 0.0.0.0)
   -C, --cwd <dir>     Initial workspace (default: current directory)
       --open          Open the UI in your browser
   -h, --help          Show this help`);
